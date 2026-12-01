@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+"""Окно Link: питание, время, три индикатора. Разбор — в логе."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from nicegui import app, ui
+
+import vpn_link
+import vpn_proxy_watchdog
+import vpn_win
+
+VPN_DIR = Path(__file__).resolve().parent
+STATUS_FILE = VPN_DIR / "vpn_proxy_status.json"
+PID_FILE = VPN_DIR / "vpn_proxy_watchdog.pid"
+TRY_PID = VPN_DIR / "vpn_link_try.pid"
+TRY_STOP = VPN_DIR / "vpn_link_try.stop"
+ENGINE_LOG = VPN_DIR / "vpn_panel_engine.log"
+UI_PORT = 8791
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+CSS = """
+html, body, #app, .q-layout, .q-page-container, .q-page, .nicegui-content {
+	margin: 0; background: #05060a !important; color: #d7deea; overflow: hidden;
+	font-family: Bahnschrift, "Segoe UI", sans-serif;
+}
+.q-page, .nicegui-content {
+	width: 100% !important; min-height: 100vh !important; padding: 0 !important;
+	display: flex !important; align-items: center !important; justify-content: center !important;
+}
+.face {
+	width: 100%; min-height: 100vh;
+	display: flex; flex-direction: column; align-items: center; justify-content: center;
+	gap: 28px;
+	background:
+		radial-gradient(420px 220px at 50% 28%, rgba(90, 140, 255, 0.10), transparent 70%),
+		#05060a;
+}
+.ring {
+	width: 188px; height: 188px; border-radius: 50%;
+	display: grid; place-items: center;
+	background: transparent;
+	box-shadow: inset 0 0 0 1px #1c2230;
+	transition: box-shadow 0.45s ease;
+}
+.ring.up { box-shadow: inset 0 0 0 2px #6ef3d0, 0 0 48px rgba(110,243,208,0.22); }
+.ring.search, .ring.partial { box-shadow: inset 0 0 0 2px #e6c36a, 0 0 36px rgba(230,195,106,0.16); }
+.ring.down { box-shadow: inset 0 0 0 2px #ff5d6c, 0 0 36px rgba(255,93,108,0.18); }
+button.pwr {
+	width: 132px; height: 132px; border-radius: 50%; border: 0; padding: 0; cursor: pointer;
+	display: grid; place-items: center;
+	background: radial-gradient(circle at 50% 38%, #1b2130, #0a0c11 72%);
+	color: #7d8798;
+	box-shadow: inset 0 0 0 1px #2a3142;
+}
+button.pwr.on { color: #8fffe6; box-shadow: inset 0 0 0 1px #1c6e5e, 0 0 28px rgba(110,243,208,0.35); }
+button.pwr.wait { color: #e6c36a; }
+button.pwr.bad { color: #ff5d6c; }
+.time {
+	font-size: 44px; letter-spacing: 0.12em; font-variant-numeric: tabular-nums;
+	color: #edf2f8; line-height: 1;
+}
+.time.dim { color: #3c4454; }
+.place {
+	display: flex; flex-direction: column; align-items: center; gap: 5px;
+	min-height: 40px; max-width: 340px;
+}
+.place.dim { gap: 0; }
+.vpn {
+	min-height: 14px;
+	font-size: 11px; letter-spacing: 0.34em; text-transform: uppercase;
+	color: #6ef3d0;
+}
+.place.dim .vpn { min-height: 0; color: transparent; }
+.srvbox {
+	position: relative; width: 320px; height: 22px; overflow: hidden;
+}
+.srvline {
+	position: absolute; left: 0; right: 0; height: 22px;
+	font-size: 15px; letter-spacing: 0.02em; line-height: 22px;
+	text-align: center; color: #e8eef8;
+	white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.srvline.prev { opacity: 0; transform: translateY(-100%); }
+.place.dim .srvline { color: #3c4454; }
+.srvbox.test:not(.swap) .now { animation: weak 1.8s ease-in-out infinite; }
+.srvbox.swap .prev { animation: outup 0.42s ease forwards; }
+.srvbox.swap .now { animation: inup 0.42s ease forwards; }
+@keyframes weak { 50% { opacity: 0.4; } }
+@keyframes outup {
+	from { transform: translateY(0); opacity: 0.4; }
+	to { transform: translateY(-110%); opacity: 0; }
+}
+@keyframes inup {
+	from { transform: translateY(110%); opacity: 0; }
+	to { transform: translateY(0); opacity: 1; }
+}
+.rolewrap { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+button.role {
+	width: 100%; height: 48px; border-radius: 12px; cursor: pointer;
+	border: 1px solid #2a3142; background: #0c1018; color: #d7deea;
+	letter-spacing: 0.18em; font-size: 12px; text-transform: uppercase;
+}
+.lamps { display: flex; gap: 28px; }
+.lamp { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 54px; }
+.dot {
+	width: 14px; height: 14px; border-radius: 50%; background: #232833;
+	box-shadow: inset 0 0 0 1px #111;
+}
+.dot.ok { background: #6ef3d0; box-shadow: 0 0 12px rgba(110,243,208,0.85); }
+.dot.bad { background: #ff5d6c; box-shadow: 0 0 12px rgba(255,93,108,0.75); }
+.dot.wait { background: #e6c36a; box-shadow: 0 0 10px rgba(230,195,106,0.7); animation: blink 1.1s ease-in-out infinite; }
+.tag { font-size: 11px; letter-spacing: 0.28em; color: #6d788c; }
+.steps { display: flex; gap: 6px; width: 196px; height: 6px; }
+.steps i { flex: 1; border-radius: 3px; background: #1c2230; display: block; }
+.steps i.done { background: #6ef3d0; }
+.steps i.now { background: #e6c36a; }
+.steps i.bad { background: #ff5d6c; }
+.tools { position: absolute; top: 16px; right: 16px; z-index: 2; display: flex; gap: 8px; }
+button.tool {
+	width: 36px; height: 36px; border-radius: 10px; padding: 0; cursor: pointer;
+	display: grid; place-items: center;
+	border: 1px solid #2a3142; background: #0c1018; color: #8b95a8;
+}
+button.tool:hover { color: #e8eef8; border-color: #3d4b63; }
+.sheet {
+	display: none; position: absolute; inset: 0; z-index: 3;
+	box-sizing: border-box; padding: 22px 22px 28px; overflow: auto;
+	background: #05060a; flex-direction: column; gap: 18px;
+}
+.sheet.show { display: flex; }
+.sheethead { display: flex; align-items: center; gap: 12px; }
+button.back {
+	width: 36px; height: 36px; border-radius: 10px; padding: 0; cursor: pointer;
+	display: grid; place-items: center;
+	border: 1px solid #2a3142; background: #0c1018; color: #d7deea;
+}
+.shtitle { font-size: 13px; letter-spacing: 0.22em; color: #8b95a8; text-transform: uppercase; }
+.opts { display: flex; flex-direction: column; gap: 10px; }
+.add { display: flex; gap: 8px; align-items: center; }
+.sublink { flex: 1; }
+.sublink .q-field__control {
+	height: 48px; padding: 0 12px; border-radius: 12px;
+	background: #0c1018; box-shadow: inset 0 0 0 1px #222833;
+}
+.sublink .q-field__native { color: #e8eef8; font-size: 13px; }
+.sublink .q-field__label, .sublink input::placeholder { color: #5c6678; }
+button.save {
+	height: 48px; padding: 0 14px; border-radius: 12px; cursor: pointer;
+	border: 1px solid #2a3142; background: #0c1018; color: #d7deea;
+	letter-spacing: 0.12em; font-size: 12px;
+}
+.opt {
+	display: flex; align-items: center; justify-content: space-between;
+	height: 52px; padding: 0 14px; border-radius: 12px;
+	border: 1px solid #222833; background: #0c1018;
+}
+.optname {
+	font-size: 12px; letter-spacing: 0.22em; text-transform: uppercase; color: #6ef3d0;
+}
+button.del {
+	width: 32px; height: 32px; border-radius: 10px; padding: 0; cursor: pointer;
+	display: grid; place-items: center;
+	border: 1px solid #2a3142; background: transparent; color: #8b95a8;
+}
+button.del:hover { color: #ff5d6c; border-color: #5a3038; }
+.miss { font-size: 12px; letter-spacing: 0.08em; color: #5c6678; }
+button.sw {
+	width: 46px; height: 26px; border-radius: 13px; border: 1px solid #2a3142;
+	background: #121722; padding: 0; cursor: pointer; position: relative;
+}
+button.sw i {
+	position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+	background: #7d8798; display: block;
+}
+button.sw.on { background: #14382f; border-color: #1c6e5e; }
+button.sw.on i { left: 21px; background: #6ef3d0; }
+@keyframes blink { 50% { opacity: 0.35; } }
+"""
+
+SITES = (("gpt", "GPT"), ("youtube", "YouTube"), ("cursor", "Cursor"))
+AUTHOR_FILE = VPN_DIR / "LinkVPN.author"
+REPO_NAME = "link_vpn_ui"
+REPO_URL = "https://github.com/AkiHora/link_vpn_ui.git"
+
+
+def _author() -> bool:
+	return AUTHOR_FILE.is_file()
+
+
+def _cmd(args: list[str]) -> tuple[int, str]:
+	proc = subprocess.run(
+		args,
+		cwd=str(VPN_DIR),
+		capture_output=True,
+		creationflags=CREATE_NO_WINDOW,
+	)
+	text = ((proc.stdout or b"") + (proc.stderr or b"")).decode("utf-8", "replace").strip()
+	return proc.returncode, text
+
+
+def _last(text: str) -> str:
+	line = text.splitlines()[-1].strip() if text else "не вышло"
+	return line[:140]
+
+
+def _upload() -> str:
+	if not _author():
+		return "это не ваша копия"
+	code, _ = _cmd(["git", "check-ignore", "-q", "vpn_secrets.local.txt"])
+	if code != 0:
+		return "заливка остановлена: подписки не скрыты"
+	code, text = _cmd(["git", "add", "-A"])
+	if code != 0:
+		return _last(text)
+	code, text = _cmd(["git", "status", "--porcelain"])
+	if code != 0:
+		return _last(text)
+	if not text.strip():
+		return "нечего заливать"
+	code, text = _cmd([
+		"git",
+		"-c", "user.name=Даниил",
+		"-c", "user.email=55024563+AkiHora@users.noreply.github.com",
+		"commit", "-m", "обновление LinkVPN",
+	])
+	if code != 0:
+		return _last(text)
+	code, text = _cmd(["git", "remote"])
+	if code != 0:
+		return _last(text)
+	if "origin" not in text.split():
+		code, text = _cmd(["git", "remote", "add", "origin", REPO_URL])
+		if code != 0:
+			return _last(text)
+	code, text = _cmd(["git", "push", "-u", "origin", "HEAD"])
+	if code != 0:
+		return _last(text)
+	return "залито"
+
+
+def _update() -> str:
+	code, text = _cmd(["git", "remote"])
+	if code != 0 or "origin" not in text.split():
+		return "обновлять пока неоткуда"
+	code, text = _cmd(["git", "pull", "--ff-only"])
+	if code != 0:
+		return _last(text)
+	if "Already up to date" in text:
+		return "уже последняя версия"
+	return "обновлено"
+
+_GEAR = (
+	'<svg viewBox="0 0 24 24" width="18" height="18">'
+	'<path fill="currentColor" d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.03-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/>'
+	"</svg>"
+)
+_BACK = (
+	'<svg viewBox="0 0 24 24" width="18" height="18">'
+	'<path fill="currentColor" d="M15.4 7.4 14 6l-6 6 6 6 1.4-1.4L10.8 12z"/>'
+	"</svg>"
+)
+
+
+def _pid_alive(pid: int) -> bool:
+	if pid <= 0:
+		return False
+	import ctypes
+	kernel32 = ctypes.windll.kernel32
+	kernel32.OpenProcess.restype = ctypes.c_void_p
+	handle = kernel32.OpenProcess(0x1000, False, pid)
+	if not handle:
+		return False
+	kernel32.CloseHandle(handle)
+	return True
+
+
+def _clock_boot(engine: Engine) -> tuple[str, str]:
+	on = engine.running()
+	status = _read_status() if on else {}
+	targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
+	full = on and all(targets.get(name) == "ok" for name in ("gpt", "youtube", "cursor"))
+	if not full:
+		return "0", "0"
+	engine.tick()
+	return f"{time.time() - engine.shown:.3f}", "1"
+
+
+def _step_html(on: bool, starting: bool, state: str, phase: str, full: bool) -> str:
+	mark = ["", "", "", ""]
+	if on or starting:
+		mark[0] = "done" if on else "now"
+	if on and (phase == "socks" or state == "search"):
+		mark[1] = "now"
+	if on and (phase == "tun" or state in ("up", "partial", "down")):
+		mark[1] = "done"
+		mark[2] = "done"
+		mark[3] = "done" if full else ("bad" if state == "down" else "now")
+	return "".join(f"<i class='{item}'></i>" if item else "<i></i>" for item in mark)
+
+
+def _read_status() -> dict:
+	try:
+		return json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+	except (OSError, json.JSONDecodeError):
+		return {}
+
+
+def _log(msg: str) -> None:
+	line = time.strftime("%H:%M:%S") + "  " + msg
+	try:
+		with ENGINE_LOG.open("a", encoding="utf-8") as fh:
+			fh.write(line + "\n")
+	except OSError:
+		pass
+
+
+def _happ_running() -> bool:
+	return vpn_proxy_watchdog.happ_tunnel_up()
+
+
+def _engine_pid() -> int:
+	try:
+		return int(PID_FILE.read_text(encoding="utf-8").strip())
+	except (OSError, ValueError):
+		return 0
+
+
+def _try_pid() -> int:
+	try:
+		return int(TRY_PID.read_text(encoding="utf-8").strip())
+	except (OSError, ValueError):
+		return 0
+
+
+class Engine:
+	def __init__(self) -> None:
+		self.proc: subprocess.Popen | None = None
+		self.log = None
+		self.streak_t0: float | None = None
+		self.shown = 0.0
+		self._happ = False
+		self._trace_key: tuple | None = None
+		self._stopping = False
+		self._stop_gen = 0
+		self._starting = False
+		vpn_proxy_watchdog.clear_dead_link_proxy()
+		threading.Thread(target=self._happ_loop, name="happ-watch", daemon=True).start()
+
+	def _happ_loop(self) -> None:
+		while True:
+			try:
+				self._happ = _happ_running()
+			except Exception:
+				self._happ = False
+			time.sleep(2)
+
+	def running(self) -> bool:
+		if self._stopping:
+			return False
+		return _pid_alive(_try_pid())
+
+	def start(self) -> None:
+		self._stop_gen += 1
+		self._stopping = False
+		if self.running():
+			_log("включение пропущено: уже запущено")
+			return
+		vpn_proxy_watchdog.clear_dead_link_proxy()
+		self.streak_t0 = None
+		try:
+			TRY_STOP.unlink(missing_ok=True)
+		except OSError:
+			pass
+		import ctypes
+		exe = Path(sys.executable)
+		if exe.name.lower() == "pythonw.exe":
+			exe = exe.with_name("python.exe")
+		script = str(VPN_DIR / "vpn_link_try.py")
+		task = subprocess.run(
+			["schtasks", "/Run", "/TN", "LinkVPN"],
+			capture_output=True,
+			creationflags=CREATE_NO_WINDOW,
+		)
+		if task.returncode == 0:
+			self._starting = True
+			_log("включение")
+			return
+		rc = ctypes.windll.shell32.ShellExecuteW(
+			None, "runas", str(exe), subprocess.list2cmdline([script]), str(VPN_DIR), 0,
+		)
+		if rc <= 32:
+			self._starting = False
+			_log("права не подтверждены, сеть не менялась")
+		else:
+			self._starting = True
+			_log("включение")
+
+	def stop(self) -> None:
+		self._stop_gen += 1
+		gen = self._stop_gen
+		self._stopping = True
+		self._starting = False
+		self.streak_t0 = None
+		try:
+			TRY_STOP.write_text("nohapp", encoding="utf-8")
+		except OSError:
+			pass
+		_log("выключение")
+		threading.Thread(target=self._finish_stop, args=(gen,), daemon=True).start()
+
+	def _finish_stop(self, gen: int) -> None:
+		for _ in range(16):
+			if gen != self._stop_gen or not _pid_alive(_try_pid()):
+				break
+			time.sleep(0.25)
+		pid = _try_pid()
+		if gen == self._stop_gen and _pid_alive(pid):
+			subprocess.run(
+				["taskkill", "/PID", str(pid), "/T", "/F"],
+				capture_output=True,
+				creationflags=CREATE_NO_WINDOW,
+			)
+			_log("процесс остановлен, Happ не включал")
+		if gen == self._stop_gen:
+			self._stopping = False
+			self.proc = None
+			vpn_proxy_watchdog.clear_dead_link_proxy()
+
+	def toggle(self) -> None:
+		try:
+			if self.running():
+				self.stop()
+			else:
+				self.start()
+		except Exception as exc:
+			try:
+				with open(ENGINE_LOG, "a", encoding="utf-8") as fh:
+					fh.write(f"toggle: {exc}\n")
+			except OSError:
+				pass
+		_refresh_faces()
+
+	def tick(self) -> None:
+		on = self.running()
+		if on:
+			self._starting = False
+		status = _read_status() if on else {}
+		self._note(on, status)
+		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
+		full = self.running() and all(targets.get(name) == "ok" for name in ("gpt", "youtube", "cursor"))
+		now = time.monotonic()
+		if full:
+			if self.streak_t0 is None:
+				self.streak_t0 = now
+			self.shown = now - self.streak_t0
+		else:
+			self.streak_t0 = None
+			self.shown = 0.0
+
+	def _note(self, on: bool, status: dict) -> None:
+		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
+		direct = status.get("direct") if isinstance(status.get("direct"), dict) else {}
+		phase = str(status.get("phase") or ("off" if not on else status.get("state") or ""))
+		sub = str(status.get("sub") or "") if on else ""
+		key = (
+			on,
+			phase,
+			sub,
+			tuple((name, targets.get(name)) for name, _title in SITES),
+			tuple((name, direct.get(name)) for name, _title in SITES),
+		)
+		if key == self._trace_key:
+			return
+		self._trace_key = key
+		_log(
+			f"фаза {phase or 'off'}"
+			f" gpt={targets.get('gpt') or '—'}"
+			f" yt={targets.get('youtube') or '—'}"
+			f" cur={targets.get('cursor') or '—'}"
+			f" sub={sub or '—'}"
+			f" direct={direct or {}}"
+		)
+
+_faces: list[Face] = []
+
+
+def _refresh_faces() -> None:
+	for face in list(_faces):
+		try:
+			face.paint()
+		except Exception:
+			if face in _faces:
+				_faces.remove(face)
+
+
+class Face:
+	"""Элементы одного окна. Их нельзя делить между Cursor и отдельной программой."""
+
+	def __init__(self, engine: Engine) -> None:
+		self.engine = engine
+		self.dots: dict[str, object] = {}
+		self.view = "main"
+		self._sub_cache: dict[str, str] = {}
+		self._sub_busy: set[str] = set()
+		self._srv_text = ""
+		self._swap_until = 0.0
+		self._role_busy = False
+		self._role_msg = ""
+		self._role_shown = ""
+		self._clock_key: tuple[str, str] | None = None
+		self._clock_epoch: float | None = None
+		ui.add_head_html(
+			"<script>"
+			"setInterval(function(){"
+			"var el=document.querySelector('.time');"
+			"if(!el) return;"
+			"var on=el.dataset.on==='1';"
+			"var t0=parseFloat(el.dataset.t0||'0');"
+			"var whole=0;"
+			"if(on && t0) whole=Math.max(0, Math.floor(Date.now()/1000 - t0));"
+			"var hh=String(Math.floor(whole/3600)).padStart(2,'0');"
+			"var mm=String(Math.floor((whole%3600)/60)).padStart(2,'0');"
+			"var ss=String(whole%60).padStart(2,'0');"
+			"var text=hh+':'+mm+':'+ss;"
+			"if(el.textContent!==text) el.textContent=text;"
+			"el.classList.toggle('dim', !on);"
+			"},250);"
+			"</script>"
+		)
+		ui.add_css(CSS)
+		with ui.element("div").classes("face"):
+			with ui.element("div").classes("tools"):
+				gear = ui.element("button").classes("tool")
+				gear.props("type=button")
+				gear.on("click", lambda: self._open("settings"))
+				with gear:
+					ui.html(_GEAR, sanitize=False)
+			self.ring = ui.element("div").classes("ring off")
+			with self.ring:
+				self.pwr = ui.element("button").classes("pwr")
+				self.pwr.props("type=button")
+				self.pwr.on("click", self.toggle)
+				with self.pwr:
+					ui.html(
+						'<svg viewBox="0 0 24 24" width="46" height="46">'
+						'<path fill="currentColor" d="M13 3h-2v10h2V3zm4.83 2.17-1.42 1.42A6.92 6.92 0 0 1 19 12c0 3.87-3.13 7-7 7s-7-3.13-7-7c0-2.05.88-3.89 2.28-5.17L5.86 5.17A8.96 8.96 0 0 0 3 12a9 9 0 1 0 18 0c0-2.74-1.23-5.18-3.17-6.83z"/>'
+						'</svg>',
+						sanitize=False,
+					)
+			boot_t0, boot_on = _clock_boot(engine)
+			self.time = ui.label("00:00:00").classes("time" if boot_on == "1" else "time dim")
+			self.time.props(f"data-t0={boot_t0} data-on={boot_on}")
+			self.place = ui.element("div").classes("place dim")
+			with self.place:
+				self.vpn = ui.label("").classes("vpn")
+				self.srvbox = ui.element("div").classes("srvbox").props("id=link-srv")
+				with self.srvbox:
+					self.srv_prev = ui.label("").classes("srvline prev")
+					self.srv = ui.label("—").classes("srvline now")
+			self.steps = ui.html("<i></i><i></i><i></i><i></i>").classes("steps")
+			self._clock_key = (boot_t0, boot_on)
+			if boot_on == "1":
+				self._clock_epoch = float(boot_t0)
+			with ui.element("div").classes("lamps"):
+				for key, title in (("gpt", "GPT"), ("youtube", "YT"), ("cursor", "CUR")):
+					with ui.element("div").classes("lamp"):
+						self.dots[key] = ui.element("div").classes("dot")
+						ui.label(title).classes("tag")
+			self.settings = ui.element("div").classes("sheet")
+			with self.settings:
+				with ui.element("div").classes("sheethead"):
+					back = ui.element("button").classes("back")
+					back.props("type=button")
+					back.on("click", lambda: self._open("main"))
+					with back:
+						ui.html(_BACK, sanitize=False)
+					ui.label("подписки").classes("shtitle")
+				self.opts = ui.element("div").classes("opts")
+				self._fill_opts()
+				with ui.element("div").classes("add"):
+					self.sub_input = ui.input(placeholder="ссылка на подписку").classes("sublink").props("borderless dark")
+					self.sub_input.on("keydown.enter", self._save_sub)
+					save = ui.element("button").classes("save")
+					save.props("type=button")
+					save.on("click", self._save_sub)
+					with save:
+						ui.label("ок")
+				self.sub_hint = ui.label("").classes("miss")
+				with ui.element("div").classes("rolewrap"):
+					role = ui.element("button").classes("role")
+					role.props("type=button")
+					role.on("click", self._role)
+					with role:
+						self.role_label = ui.label("залить" if _author() else "обновить")
+					self.role_hint = ui.label("").classes("miss")
+		_faces.append(self)
+		timer = ui.timer(0.4, self._tick)
+
+		def _drop() -> None:
+			timer.cancel()
+			if self in _faces:
+				_faces.remove(self)
+
+		ui.context.client.on_disconnect(_drop)
+
+	def _fill_opts(self) -> None:
+		self.opts.clear()
+		with self.opts:
+			for row in vpn_link.subscription_rows():
+				with ui.element("div").classes("opt"):
+					ui.label(row["name"]).classes("optname")
+					btn = ui.element("button").classes("del")
+					btn.props("type=button")
+					btn.on("click", lambda n=row["name"]: self._drop_sub(n))
+					with btn:
+						ui.label("×")
+
+	def _save_sub(self, *_a) -> None:
+		err = vpn_link.add_subscription(str(self.sub_input.value or ""))
+		self.sub_hint.set_text(err)
+		if not err:
+			self.sub_input.value = ""
+			self._fill_opts()
+
+	def _drop_sub(self, name: str) -> None:
+		vpn_link.remove_subscription(name)
+		self.sub_hint.set_text("")
+		self._fill_opts()
+
+	def _show_server(self, text: str, testing: bool, dim: bool) -> None:
+		if dim:
+			self.place.classes(add="dim")
+		else:
+			self.place.classes(remove="dim")
+		real = text not in ("", "—", "поиск")
+		prev_real = self._srv_text not in ("", "—", "поиск")
+		changed = real and prev_real and text != self._srv_text
+		if testing and changed:
+			old = self._srv_text
+			self.srv_prev.set_text(old)
+			self.srv.set_text(text)
+			self._srv_text = text
+			self._swap_until = time.time() + 0.48
+			self.srvbox.classes(add="test")
+			self.srvbox.classes(add="swap")
+			payload = json.dumps({"prev": old, "now": text}, ensure_ascii=False)
+			ui.run_javascript(
+				"const p=" + payload + ";"
+				"const el=document.getElementById('link-srv');"
+				"if(!el) return;"
+				"const a=el.querySelector('.prev');"
+				"const b=el.querySelector('.now');"
+				"if(a) a.textContent=p.prev;"
+				"if(b) b.textContent=p.now;"
+				"el.classList.add('test');"
+				"el.classList.remove('swap');"
+				"void el.offsetWidth;"
+				"el.classList.add('swap');"
+			)
+			return
+		self.srv.set_text(text)
+		self._srv_text = text
+		if testing and real:
+			self.srvbox.classes(add="test")
+		else:
+			self.srvbox.classes(remove="test")
+		if time.time() >= self._swap_until:
+			self.srvbox.classes(remove="swap")
+
+	def _role(self) -> None:
+		if self._role_busy:
+			return
+		self._role_busy = True
+		self._role_msg = "секунду"
+		author = _author()
+		threading.Thread(target=self._role_work, args=(author,), daemon=True).start()
+
+	def _role_work(self, author: bool) -> None:
+		try:
+			self._role_msg = _upload() if author else _update()
+		except Exception as exc:
+			self._role_msg = str(exc)[:140]
+		self._role_busy = False
+
+	def _vpn_name(self, node: str, published: str) -> str:
+		if published:
+			return published
+		if not node or node in self._sub_cache:
+			return self._sub_cache.get(node, "")
+		if node not in self._sub_busy:
+			self._sub_busy.add(node)
+			threading.Thread(target=self._load_sub, args=(node,), daemon=True).start()
+		return ""
+
+	def _load_sub(self, node: str) -> None:
+		try:
+			found = vpn_link.source_of(node)
+		except Exception:
+			found = ""
+		self._sub_cache[node] = found
+		self._sub_busy.discard(node)
+
+	def toggle(self) -> None:
+		self.engine.toggle()
+
+	def _open(self, view: str) -> None:
+		self.view = view
+		self.paint()
+
+	def _tick(self) -> None:
+		try:
+			self.engine.tick()
+			self.paint()
+		except Exception as exc:
+			_log("tick: " + str(exc)[:200])
+
+	def paint(self) -> None:
+		engine = self.engine
+		on = engine.running()
+		status = _read_status() if on else {}
+		state = str(status.get("state") or "")
+		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
+		full = on and all(targets.get(name) == "ok" for name in ("gpt", "youtube", "cursor"))
+		if not on:
+			mode = "off"
+		elif engine._happ:
+			mode = "partial"
+		elif full or state == "up":
+			mode = "up"
+		elif state == "partial":
+			mode = "partial"
+		elif state == "down":
+			mode = "down"
+		else:
+			mode = "search"
+		for name in ("off", "up", "search", "down", "partial"):
+			self.ring.classes(remove=name)
+		self.ring.classes(add=mode)
+		for name in ("on", "wait", "bad"):
+			self.pwr.classes(remove=name)
+		pwr_kind = {"up": "on", "partial": "wait", "down": "bad", "search": "wait"}.get(mode, "")
+		if pwr_kind:
+			self.pwr.classes(add=pwr_kind)
+		if full:
+			if self._clock_epoch is None:
+				self._clock_epoch = time.time() - engine.shown
+			t0 = f"{self._clock_epoch:.3f}"
+			active = "1"
+		else:
+			self._clock_epoch = None
+			t0 = "0"
+			active = "0"
+		if (t0, active) != self._clock_key:
+			self._clock_key = (t0, active)
+			ui.run_javascript(
+				"const el=document.querySelector('.time');"
+				f"if(el){{el.dataset.t0='{t0}';el.dataset.on='{active}';}}"
+			)
+		self.steps.set_content(_step_html(on, engine._starting, state, str(status.get("phase") or ""), full))
+		node = str(status.get("node") or "").strip() if on else ""
+		sub = self._vpn_name(node, str(status.get("sub") or "").strip()) if on else ""
+		if not on:
+			self.vpn.set_text("")
+			self._show_server("—", False, True)
+		elif node or sub:
+			self.vpn.set_text(sub)
+			self._show_server(node or "поиск", mode == "search", False)
+		else:
+			self.vpn.set_text("")
+			self._show_server("поиск", False, True)
+		if self._role_shown != self._role_msg:
+			self._role_shown = self._role_msg
+			self.role_hint.set_text(self._role_msg)
+		for name, el in self.dots.items():
+			flag = targets.get(name) if on else None
+			if not on or flag is None:
+				kind = "wait" if on and mode == "search" else ""
+			elif flag == "ok":
+				kind = "ok"
+			else:
+				kind = "bad"
+			for old in ("ok", "bad", "wait"):
+				el.classes(remove=old)
+			if kind:
+				el.classes(add=kind)
+		if self.view == "settings":
+			self.settings.classes(add="show")
+		else:
+			self.settings.classes(remove="show")
+
+
+def main() -> None:
+	if not vpn_win.claim_single_instance():
+		return
+	vpn_win.prepare_windows_app()
+	engine = Engine()
+
+	@ui.page("/")
+	def _page() -> None:
+		Face(engine)
+
+	def _closed(*_a) -> None:
+		engine.stop()
+
+	try:
+		app.native.on("closed", _closed)
+	except Exception:
+		app.on_shutdown(_closed)
+
+	threading.Thread(target=vpn_win.watch_window_icon, daemon=True).start()
+	icon = str(vpn_win.ICON_ICO) if vpn_win.ICON_ICO.is_file() else None
+	ui.run(
+		title=vpn_win.WINDOW_TITLE,
+		reload=False,
+		show=False,
+		native=True,
+		dark=True,
+		window_size=(400, 640),
+		host="127.0.0.1",
+		port=UI_PORT,
+		favicon=icon,
+	)
+
+
+if __name__ == "__main__":
+	main()
