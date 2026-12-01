@@ -31,3 +31,10 @@ vpn_panel_engine.log
 vpn_panel_settings.json
 vpn_cursor_diag.txt
 vpn_cursor_diag.json
+mac/vpn_mac_progress.txt
+mac/vpn_mac_status.json
+mac/vpn_mac_xray.log
+mac/vpn_mac.pid
+mac/xray/xray
+mac/xray/*.dat
+mac/xray/*.zip

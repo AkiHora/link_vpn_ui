@@ -1,27 +1,33 @@
-# vpn_check
+# link_vpn_ui
 
-Отдельно от прошивки МК: автотест подписки Blanc/Duck через Xray.
+LinkVPN — интерфейс-проводник к подписке VPN.
 
-## Быстрый старт (работа / любая сеть)
+## Windows
 
 ```powershell
-cd vpn_check
-# URL в vpn_secrets.local.txt (скопировать из .example)
-
-python vpn_sub_autotest.py --filter Extra --max-nodes 15
+python -m pip install nicegui pillow
+pythonw vpn_panel.py
 ```
 
-В Happ подключить ноду из топа в `vpn_autotest_*.json` (TUN, без MUX).
+Или ярлык / `LinkVPN.exe` после первого запуска через `pythonw`.
 
-## Xray
+## macOS (удалённый тест)
 
-Уже лежит в `xray/xray.exe` (Windows 64-bit). Переустановка: [Xray-core releases](https://github.com/XTLS/Xray-core/releases) → **Xray-windows-64.zip** → распаковать сюда.
+Отдельные файлы в [`mac/`](mac/README.md):
 
-## Скрипты
+```bash
+chmod +x mac/run.sh mac/fetch_xray.sh
+./mac/run.sh
+```
 
-| Файл | Назначение |
-|------|------------|
-| `vpn_sub_autotest.py` | Прогон нод подписки через Xray |
-| `vpn_network_diag.py` | IP/HTTP до и после VPN в Happ (интерактивно) |
+На Mac сейчас: окно, подписки, версии и SOCKS-проба узла.
+Системный туннель как на Windows ещё не сделан.
 
-URL подписки: `vpn_secrets.local.txt` или `.example`.
+## Секреты
+
+Ссылки подписки — в `vpn_secrets.local.txt` (не в git) или в настройках окна.
+Пример: `vpn_secrets.local.txt.example`.
+
+## Репозиторий
+
+https://github.com/AkiHora/link_vpn_ui
