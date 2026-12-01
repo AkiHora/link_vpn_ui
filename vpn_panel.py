@@ -8,6 +8,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from nicegui import app, ui
@@ -36,6 +38,7 @@ html, body, #app, .q-layout, .q-page-container, .q-page, .nicegui-content {
 	display: flex !important; align-items: center !important; justify-content: center !important;
 }
 .face {
+	position: relative;
 	width: 100%; min-height: 100vh;
 	display: flex; flex-direction: column; align-items: center; justify-content: center;
 	gap: 28px;
@@ -103,11 +106,29 @@ button.pwr.bad { color: #ff5d6c; }
 	to { transform: translateY(0); opacity: 1; }
 }
 .rolewrap { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+.verrow {
+	display: flex; align-items: center; justify-content: space-between; gap: 10px;
+	min-height: 40px;
+}
+.vertext {
+	font-size: 12px; letter-spacing: 0.06em; color: #8b95a8; line-height: 1.35;
+}
+.vertext.new { color: #e6c36a; }
+button.check {
+	height: 36px; padding: 0 12px; border-radius: 10px; cursor: pointer;
+	border: 1px solid #2a3142; background: #0c1018; color: #d7deea;
+	letter-spacing: 0.12em; font-size: 11px; text-transform: uppercase; white-space: nowrap;
+}
 button.role {
 	width: 100%; height: 48px; border-radius: 12px; cursor: pointer;
 	border: 1px solid #2a3142; background: #0c1018; color: #d7deea;
 	letter-spacing: 0.18em; font-size: 12px; text-transform: uppercase;
 }
+.facever {
+	position: absolute; bottom: 16px; left: 0; right: 0;
+	text-align: center; font-size: 11px; letter-spacing: 0.08em; color: #3c4454;
+}
+.facever.new { color: #8a7340; }
 .lamps { display: flex; gap: 28px; }
 .lamp { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 54px; }
 .dot {
@@ -187,8 +208,11 @@ button.sw.on i { left: 21px; background: #6ef3d0; }
 
 SITES = (("gpt", "GPT"), ("youtube", "YouTube"), ("cursor", "Cursor"))
 AUTHOR_FILE = VPN_DIR / "LinkVPN.author"
+VERSION_FILE = VPN_DIR / "VERSION"
 REPO_NAME = "link_vpn_ui"
 REPO_URL = "https://github.com/AkiHora/link_vpn_ui.git"
+VERSION_URL = f"https://raw.githubusercontent.com/AkiHora/{REPO_NAME}/master/VERSION"
+_versions = {"local": "", "remote": "", "busy": False, "ok": False}
 
 
 def _author() -> bool:
@@ -211,12 +235,83 @@ def _last(text: str) -> str:
 	return line[:140]
 
 
+def _read_version(text: str) -> str:
+	for line in text.splitlines():
+		line = line.strip()
+		if line and not line.startswith("#"):
+			return line
+	return ""
+
+
+def _local_version() -> str:
+	try:
+		return _read_version(VERSION_FILE.read_text(encoding="utf-8")) or "?"
+	except OSError:
+		return "?"
+
+
+def _fetch_remote_version() -> str:
+	req = urllib.request.Request(VERSION_URL, headers={"User-Agent": "LinkVPN"})
+	try:
+		with urllib.request.urlopen(req, timeout=8) as resp:
+			return _read_version(resp.read().decode("utf-8", "replace")) or "?"
+	except (urllib.error.URLError, TimeoutError, OSError):
+		return "?"
+
+
+def _version_tuple(text: str) -> tuple[int, ...] | None:
+	parts = text.split(".")
+	if not parts or not all(part.isdigit() for part in parts):
+		return None
+	return tuple(int(part) for part in parts)
+
+
+def _remote_newer() -> bool:
+	local = _version_tuple(_versions.get("local") or "")
+	remote = _version_tuple(_versions.get("remote") or "")
+	if local is None or remote is None:
+		return False
+	return remote > local
+
+
+def _version_line() -> str:
+	local = _versions.get("local") or _local_version()
+	remote = _versions.get("remote") or "…"
+	return f"лок {local} · гит {remote}"
+
+
+def _refresh_versions() -> None:
+	if _versions["busy"]:
+		return
+	_versions["busy"] = True
+	try:
+		_versions["local"] = _local_version()
+		_versions["remote"] = _fetch_remote_version()
+		_versions["ok"] = True
+	finally:
+		_versions["busy"] = False
+
+
+def _bump_version() -> str:
+	cur = _local_version()
+	parts = cur.split(".")
+	if len(parts) >= 1 and all(part.isdigit() for part in parts):
+		parts[-1] = str(int(parts[-1]) + 1)
+		nxt = ".".join(parts)
+	else:
+		nxt = "0.1.1"
+	VERSION_FILE.write_text(nxt + "\n", encoding="utf-8")
+	_versions["local"] = nxt
+	return nxt
+
+
 def _upload() -> str:
 	if not _author():
 		return "это не ваша копия"
 	code, _ = _cmd(["git", "check-ignore", "-q", "vpn_secrets.local.txt"])
 	if code != 0:
 		return "заливка остановлена: подписки не скрыты"
+	_bump_version()
 	code, text = _cmd(["git", "add", "-A"])
 	if code != 0:
 		return _last(text)
@@ -243,7 +338,8 @@ def _upload() -> str:
 	code, text = _cmd(["git", "push", "-u", "origin", "HEAD"])
 	if code != 0:
 		return _last(text)
-	return "залито"
+	_refresh_versions()
+	return "залито " + (_versions.get("local") or "")
 
 
 def _update() -> str:
@@ -253,9 +349,10 @@ def _update() -> str:
 	code, text = _cmd(["git", "pull", "--ff-only"])
 	if code != 0:
 		return _last(text)
+	_refresh_versions()
 	if "Already up to date" in text:
 		return "уже последняя версия"
-	return "обновлено"
+	return "обновлено " + (_versions.get("local") or "")
 
 _GEAR = (
 	'<svg viewBox="0 0 24 24" width="18" height="18">'
@@ -515,6 +612,8 @@ class Face:
 		self._role_busy = False
 		self._role_msg = ""
 		self._role_shown = ""
+		self._ver_shown = ""
+		self._ver_new = False
 		self._clock_key: tuple[str, str] | None = None
 		self._clock_epoch: float | None = None
 		ui.add_head_html(
@@ -574,6 +673,7 @@ class Face:
 					with ui.element("div").classes("lamp"):
 						self.dots[key] = ui.element("div").classes("dot")
 						ui.label(title).classes("tag")
+			self.face_ver = ui.label(_version_line()).classes("facever")
 			self.settings = ui.element("div").classes("sheet")
 			with self.settings:
 				with ui.element("div").classes("sheethead"):
@@ -595,6 +695,13 @@ class Face:
 						ui.label("ок")
 				self.sub_hint = ui.label("").classes("miss")
 				with ui.element("div").classes("rolewrap"):
+					with ui.element("div").classes("verrow"):
+						self.ver_label = ui.label(_version_line()).classes("vertext")
+						check = ui.element("button").classes("check")
+						check.props("type=button")
+						check.on("click", self._check_versions)
+						with check:
+							ui.label("проверить")
 					role = ui.element("button").classes("role")
 					role.props("type=button")
 					role.on("click", self._role)
@@ -603,9 +710,12 @@ class Face:
 					self.role_hint = ui.label("").classes("miss")
 		_faces.append(self)
 		timer = ui.timer(0.4, self._tick)
+		hour = ui.timer(3600, self._check_versions)
+		self._check_versions()
 
 		def _drop() -> None:
 			timer.cancel()
+			hour.cancel()
 			if self in _faces:
 				_faces.remove(self)
 
@@ -674,6 +784,11 @@ class Face:
 			self.srvbox.classes(remove="test")
 		if time.time() >= self._swap_until:
 			self.srvbox.classes(remove="swap")
+
+	def _check_versions(self) -> None:
+		if _versions["busy"]:
+			return
+		threading.Thread(target=_refresh_versions, daemon=True).start()
 
 	def _role(self) -> None:
 		if self._role_busy:
@@ -779,6 +894,19 @@ class Face:
 		if self._role_shown != self._role_msg:
 			self._role_shown = self._role_msg
 			self.role_hint.set_text(self._role_msg)
+		line = _version_line()
+		newer = _remote_newer()
+		if self._ver_shown != line or self._ver_new != newer:
+			self._ver_shown = line
+			self._ver_new = newer
+			self.face_ver.set_text(line)
+			self.ver_label.set_text(line)
+			if newer:
+				self.face_ver.classes(add="new")
+				self.ver_label.classes(add="new")
+			else:
+				self.face_ver.classes(remove="new")
+				self.ver_label.classes(remove="new")
 		for name, el in self.dots.items():
 			flag = targets.get(name) if on else None
 			if not on or flag is None:
