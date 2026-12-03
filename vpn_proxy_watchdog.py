@@ -330,7 +330,17 @@ def build_runtime_config(
 	direct_iface: str = "",
 ) -> dict[str, Any]:
 	rules: list[dict[str, Any]] = [
-		{"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
+		{"type": "field", "ip": ["geoip:private", "100.64.0.0/10"], "outboundTag": "direct"},
+		{
+			"type": "field",
+			"domain": [
+				"domain:tailscale.com",
+				"domain:tailscale.io",
+				"domain:anydesk.com",
+				"domain:anydesk.net",
+			],
+			"outboundTag": "direct",
+		},
 	]
 	if zapret_running():
 		rules.append({

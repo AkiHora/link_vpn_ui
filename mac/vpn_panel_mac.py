@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Окно LinkVPN для macOS-теста."""
+"""Окно LinkVPN для macOS — минимализм и паритет с Windows."""
 
 from __future__ import annotations
 
@@ -80,8 +80,25 @@ button.pwr.bad { color: #ff5d6c; }
 	font-size: 15px; letter-spacing: 0.02em; line-height: 22px;
 	text-align: center; color: #e8eef8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.srvline.prev { opacity: 0; transform: translateY(-100%); }
 .place.dim .srvline { color: #3c4454; }
-.note { max-width: 320px; text-align: center; font-size: 12px; color: #6d788c; min-height: 16px; }
+.srvbox.test:not(.swap) .now { animation: weak 1.8s ease-in-out infinite; }
+.srvbox.swap .prev { animation: outup 0.42s ease forwards; }
+.srvbox.swap .now { animation: inup 0.42s ease forwards; }
+@keyframes weak { 50% { opacity: 0.4; } }
+@keyframes outup {
+	from { transform: translateY(0); opacity: 0.4; }
+	to { transform: translateY(-110%); opacity: 0; }
+}
+@keyframes inup {
+	from { transform: translateY(110%); opacity: 0; }
+	to { transform: translateY(0); opacity: 1; }
+}
+.steps { display: flex; gap: 6px; width: 196px; height: 6px; }
+.steps i { flex: 1; border-radius: 3px; background: #1c2230; display: block; }
+.steps i.done { background: #6ef3d0; }
+.steps i.now { background: #e6c36a; }
+.steps i.bad { background: #ff5d6c; }
 .lamps { display: flex; gap: 28px; }
 .lamp { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 54px; }
 .dot { width: 14px; height: 14px; border-radius: 50%; background: #232833; box-shadow: inset 0 0 0 1px #111; }
@@ -150,6 +167,22 @@ _BACK = (
 	'<path fill="currentColor" d="M15.4 7.4 14 6l-6 6 6 6 1.4-1.4L10.8 12z"/>'
 	"</svg>"
 )
+
+
+def _step_html(on: bool, starting: bool, state: str, phase: str, full: bool) -> str:
+	if not on and not starting:
+		if state == "down":
+			return '<i class="bad"></i><i></i><i></i><i></i>'
+		return "<i></i><i></i><i></i><i></i>"
+	if full:
+		return '<i class="done"></i><i class="done"></i><i class="done"></i><i class="done"></i>'
+	if state == "down":
+		return '<i class="done"></i><i class="done"></i><i class="done"></i><i class="bad"></i>'
+	if phase == "tun":
+		return '<i class="done"></i><i class="done"></i><i class="now"></i><i></i>'
+	if phase == "socks" or state == "search":
+		return '<i class="done"></i><i class="now"></i><i></i><i></i>'
+	return '<i class="now"></i><i></i><i></i><i></i>'
 
 
 def _author() -> bool:
@@ -239,6 +272,8 @@ class Face:
 		self.dots: dict[str, object] = {}
 		self._sub_cache: dict[str, str] = {}
 		self._sub_busy: set[str] = set()
+		self._srv_text = ""
+		self._swap_until = 0.0
 		self._clock_epoch: float | None = None
 		self._clock_key: tuple[str, str] | None = None
 		self._role_busy = False
@@ -289,8 +324,11 @@ class Face:
 			self.place = ui.element("div").classes("place dim")
 			with self.place:
 				self.vpn = ui.label("").classes("vpn")
-				self.srv = ui.label("—").classes("srvline")
-			self.note = ui.label("mac test · socks").classes("note")
+				self.srvbox = ui.element("div").classes("srvbox").props("id=link-srv")
+				with self.srvbox:
+					self.srv_prev = ui.label("").classes("srvline prev")
+					self.srv = ui.label("—").classes("srvline now")
+			self.steps = ui.html("<i></i><i></i><i></i><i></i>").classes("steps")
 			with ui.element("div").classes("lamps"):
 				for key, title in (("gpt", "GPT"), ("youtube", "YT"), ("cursor", "CUR")):
 					with ui.element("div").classes("lamp"):
@@ -369,6 +407,46 @@ class Face:
 		self.sub_hint.set_text("")
 		self._fill_opts()
 
+	def _show_server(self, text: str, testing: bool, dim: bool) -> None:
+		if dim:
+			self.place.classes(add="dim")
+		else:
+			self.place.classes(remove="dim")
+		real = text not in ("", "—", "поиск")
+		prev_real = self._srv_text not in ("", "—", "поиск")
+		changed = real and prev_real and text != self._srv_text
+		if testing and changed:
+			old = self._srv_text
+			self.srv_prev.set_text(old)
+			self.srv.set_text(text)
+			self._srv_text = text
+			self._swap_until = time.time() + 0.48
+			self.srvbox.classes(add="test")
+			self.srvbox.classes(add="swap")
+			payload = json.dumps({"prev": old, "now": text}, ensure_ascii=False)
+			ui.run_javascript(
+				"const p=" + payload + ";"
+				"const el=document.getElementById('link-srv');"
+				"if(!el) return;"
+				"const a=el.querySelector('.prev');"
+				"const b=el.querySelector('.now');"
+				"if(a) a.textContent=p.prev;"
+				"if(b) b.textContent=p.now;"
+				"el.classList.add('test');"
+				"el.classList.remove('swap');"
+				"void el.offsetWidth;"
+				"el.classList.add('swap');"
+			)
+			return
+		self.srv.set_text(text)
+		self._srv_text = text
+		if testing and real:
+			self.srvbox.classes(add="test")
+		else:
+			self.srvbox.classes(remove="test")
+		if time.time() >= self._swap_until:
+			self.srvbox.classes(remove="swap")
+
 	def _check_versions(self) -> None:
 		if _versions["busy"]:
 			return
@@ -415,12 +493,16 @@ class Face:
 		self.paint()
 
 	def paint(self) -> None:
-		on = self.engine.running() or self.engine._starting
-		status = read_status() if on else {}
+		on = self.engine.running()
+		starting = self.engine._starting
+		status = read_status()
 		state = str(status.get("state") or "")
 		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
-		full = on and targets.get("cursor") == "ok"
-		if not on:
+		failed = (not on) and (not starting) and state == "down"
+		full = on and all(targets.get(name) == "ok" for name in ("gpt", "youtube", "cursor"))
+		if failed:
+			mode = "down"
+		elif not on and not starting:
 			mode = "off"
 		elif full or state == "up":
 			mode = "up"
@@ -451,26 +533,26 @@ class Face:
 				"const el=document.querySelector('.time');"
 				f"if(el){{el.dataset.t0='{t0}';el.dataset.on='{active}';}}"
 			)
-		node = str(status.get("node") or "").strip() if on else ""
-		sub = self._vpn_name(node, str(status.get("sub") or "").strip()) if on else ""
-		if not on:
+		self.steps.set_content(_step_html(on, starting, state, str(status.get("phase") or ""), full))
+		active_view = on or starting or failed
+		node = str(status.get("node") or "").strip() if active_view else ""
+		sub = self._vpn_name(node, str(status.get("sub") or "").strip()) if active_view else ""
+		if failed:
+			self.vpn.set_text(sub)
+			self._show_server(node or str(status.get("note") or "ошибка"), False, not (node or sub))
+		elif not on and not starting:
 			self.vpn.set_text("")
-			self.srv.set_text("—")
-			self.place.classes(add="dim")
+			self._show_server("—", False, True)
 		elif node or sub:
 			self.vpn.set_text(sub)
-			self.srv.set_text(node or "поиск")
-			self.place.classes(remove="dim")
+			self._show_server(node or "поиск", mode == "search", False)
 		else:
 			self.vpn.set_text("")
-			self.srv.set_text("поиск")
-			self.place.classes(add="dim")
-		note = str(status.get("note") or "")
-		self.note.set_text(note if on and note else "mac test · socks")
+			self._show_server("поиск", False, True)
 		for name, el in self.dots.items():
 			flag = targets.get(name) if on else None
 			if not on or flag is None:
-				kind = "wait" if on and mode == "search" else ""
+				kind = "wait" if (on or starting) and mode == "search" else ""
 			elif flag == "ok":
 				kind = "ok"
 			else:

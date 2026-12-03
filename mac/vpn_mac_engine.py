@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Движок Mac-теста: диагностика, SOCKS-проба узла, без системного TUN."""
+"""Движок LinkVPN для macOS: одноразовые права + системный TUN (utun)."""
 
 from __future__ import annotations
 
@@ -18,19 +18,20 @@ ROOT = MAC_DIR.parent
 if str(ROOT) not in sys.path:
 	sys.path.insert(0, str(ROOT))
 
-import vpn_link
-import vpn_proxy_watchdog as w
-import vpn_sub_autotest as v
-
 LOG = MAC_DIR / "vpn_mac_progress.txt"
 STATUS = MAC_DIR / "vpn_mac_status.json"
-XRAY_LOG = MAC_DIR / "vpn_mac_xray.log"
-PID_FILE = MAC_DIR / "vpn_mac.pid"
+PID_FILE = MAC_DIR / "vpn_mac_tun.pid"
+STOP_FILE = MAC_DIR / "vpn_mac_tun.stop"
+TUN_SCRIPT = MAC_DIR / "vpn_mac_tun.py"
+INSTALL_HELPER = MAC_DIR / "install_helper.sh"
 
 
 def say(msg: str) -> None:
 	line = time.strftime("%H:%M:%S") + "  " + msg
-	print(line, flush=True)
+	try:
+		print(line, flush=True)
+	except Exception:
+		pass
 	try:
 		with LOG.open("a", encoding="utf-8") as fh:
 			fh.write(line + "\n")
@@ -55,42 +56,79 @@ def read_status() -> dict[str, Any]:
 	return data if isinstance(data, dict) else {}
 
 
-def diagnostics() -> str:
-	rows = [
-		f"system={platform.system()} {platform.release()}",
-		f"machine={platform.machine()}",
-		f"python={sys.version.split()[0]}",
-		f"root={ROOT}",
-	]
-	xray = find_xray()
-	rows.append(f"xray={'есть ' + str(xray) if xray else 'нет'}")
-	return "; ".join(rows)
-
-
-def find_xray() -> Path | None:
-	for candidate in (
-		MAC_DIR / "xray" / "xray",
-		ROOT / "xray" / "xray",
-		ROOT / "xray" / "xray.exe",
+def _python() -> str:
+	for cand in (
+		"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+		"/usr/local/bin/python3",
+		sys.executable,
 	):
-		if candidate.is_file():
-			return candidate
-	return v.find_xray(None)
+		if cand and Path(cand).is_file():
+			return cand
+	return "python3"
+
+
+def _pid_alive(pid: int) -> bool:
+	if pid <= 0:
+		return False
+	try:
+		os.kill(pid, 0)
+		return True
+	except PermissionError:
+		# Процесс принадлежит root — значит жив!
+		return True
+	except OSError:
+		return False
+
+
+def _tun_pid() -> int:
+	try:
+		return int(PID_FILE.read_text(encoding="utf-8").strip())
+	except (OSError, ValueError):
+		return 0
+
+
+def _helper_ready() -> bool:
+	return Path("/etc/sudoers.d/linkvpn").exists()
+
+
+def _install_helper_once() -> bool:
+	"""Один раз спросить пароль администратора macOS, чтобы больше не спрашивать."""
+	user = os.environ.get("USER") or ""
+	py = _python()
+	shell_cmd = f'bash "{INSTALL_HELPER}" "{user}" "{py}"'
+	apple = f'do shell script "{shell_cmd.replace(chr(34), chr(92) + chr(34))}" with administrator privileges'
+	proc = subprocess.run(["osascript", "-e", apple], capture_output=True, text=True)
+	if proc.returncode == 0 and "LINKVPN_HELPER_OK" in (proc.stdout or ""):
+		say("одноразовые права macOS сохранены")
+		return True
+	err = ((proc.stderr or "") + " " + (proc.stdout or "")).strip()
+	say("права не выданы: " + err[:180])
+	return False
+
+
+def diagnostics() -> str:
+	xray = MAC_DIR / "xray" / "xray"
+	return (
+		f"system={platform.system()} {platform.release()}; "
+		f"machine={platform.machine()}; python={sys.version.split()[0]}; "
+		f"xray={'есть' if xray.is_file() else 'нет'}; "
+		f"helper={'есть' if _helper_ready() else 'нет'}"
+	)
 
 
 class Engine:
 	def __init__(self) -> None:
 		self._lock = threading.Lock()
-		self._thread: threading.Thread | None = None
-		self._stop = threading.Event()
+		self._stopping = False
 		self._starting = False
-		self.session: w.XraySession | None = None
+		self._gen = 0
 		self.shown = 0.0
 		self.streak_t0: float | None = None
-		write_status({"state": "off", "phase": "off", "node": "", "sub": "", "targets": {}, "note": "mac test"})
 
 	def running(self) -> bool:
-		return self._thread is not None and self._thread.is_alive()
+		if self._stopping:
+			return False
+		return _pid_alive(_tun_pid())
 
 	def toggle(self) -> None:
 		if self.running() or self._starting:
@@ -100,36 +138,101 @@ class Engine:
 
 	def start(self) -> None:
 		with self._lock:
-			if self.running() or self._starting:
+			self._gen += 1
+			gen = self._gen
+			self._stopping = False
+			if self.running():
 				return
 			self._starting = True
-			self._stop.clear()
-			self._thread = threading.Thread(target=self._run, name="mac-link", daemon=True)
-			self._thread.start()
+			self.streak_t0 = None
+			self.shown = 0.0
+			try:
+				STOP_FILE.unlink(missing_ok=True)
+			except OSError:
+				pass
+			write_status({"state": "search", "phase": "boot", "node": "", "sub": "", "targets": {}, "note": ""})
+			threading.Thread(target=self._launch, args=(gen,), name="mac-start", daemon=True).start()
+
+	def _launch(self, gen: int) -> None:
+		try:
+			if not _helper_ready():
+				say("запрашиваю одноразовые права администратора macOS")
+				if not _install_helper_once():
+					if gen == self._gen:
+						self._starting = False
+						write_status({"state": "down", "phase": "boot", "note": "права не подтверждены"})
+					return
+			if gen != self._gen or self._stopping:
+				return
+			py = _python()
+			env = dict(os.environ)
+			cert = "/Library/Frameworks/Python.framework/Versions/3.12/etc/openssl/cert.pem"
+			if Path(cert).is_file():
+				env["SSL_CERT_FILE"] = cert
+				env["REQUESTS_CA_BUNDLE"] = cert
+			subprocess.Popen(
+				["sudo", "-n", py, str(TUN_SCRIPT)],
+				cwd=str(ROOT),
+				env=env,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+				start_new_session=True,
+			)
+			for _ in range(25):
+				if gen != self._gen or self._stopping:
+					return
+				if _pid_alive(_tun_pid()):
+					return
+				time.sleep(0.2)
+			if gen == self._gen and not _pid_alive(_tun_pid()):
+				self._starting = False
+				st = read_status()
+				if st.get("state") != "down":
+					write_status({"state": "down", "phase": "boot", "note": "туннель не стартовал"})
+		except Exception as exc:
+			if gen == self._gen:
+				self._starting = False
+				write_status({"state": "down", "phase": "boot", "note": str(exc)[:140]})
 
 	def stop(self) -> None:
-		self._stop.set()
-		self._starting = False
-		session = self.session
-		if session is not None:
-			session.stop()
-		if self._thread and self._thread.is_alive() and threading.current_thread() is not self._thread:
-			self._thread.join(timeout=4)
-		self._thread = None
-		self.session = None
-		self.streak_t0 = None
-		self.shown = 0.0
-		write_status({"state": "off", "phase": "off", "node": "", "sub": "", "targets": {}, "note": "остановлено"})
-		say("остановлено")
+		with self._lock:
+			self._gen += 1
+			gen = self._gen
+			self._stopping = True
+			self._starting = False
+			self.streak_t0 = None
+			self.shown = 0.0
+			try:
+				STOP_FILE.write_text("nohapp", encoding="utf-8")
+			except OSError:
+				pass
+			write_status({"state": "off", "phase": "off", "node": "", "sub": "", "targets": {}, "note": "остановлено"})
+		threading.Thread(target=self._finish_stop, args=(gen,), name="mac-stop", daemon=True).start()
+
+	def _finish_stop(self, gen: int) -> None:
+		for _ in range(25):
+			if gen != self._gen:
+				return
+			if not _pid_alive(_tun_pid()):
+				break
+			time.sleep(0.2)
+		if gen == self._gen:
+			self._stopping = False
 
 	def tick(self) -> None:
-		if not self.running():
+		on = self.running()
+		if not on:
+			if self._starting:
+				st = read_status()
+				if st.get("state") in ("down", "off"):
+					self._starting = False
 			self.streak_t0 = None
 			self.shown = 0.0
 			return
-		status = read_status()
-		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
-		if targets.get("cursor") == "ok":
+		self._starting = False
+		st = read_status()
+		targets = st.get("targets") if isinstance(st.get("targets"), dict) else {}
+		if all(targets.get(name) == "ok" for name in ("gpt", "youtube", "cursor")):
 			now = time.time()
 			if self.streak_t0 is None:
 				self.streak_t0 = now
@@ -137,108 +240,3 @@ class Engine:
 		else:
 			self.streak_t0 = None
 			self.shown = 0.0
-
-	def _publish(self, state: str, phase: str, node: str = "", sub: str = "", targets: dict[str, str] | None = None, note: str = "") -> None:
-		write_status({
-			"state": state,
-			"phase": phase,
-			"node": node,
-			"sub": sub,
-			"targets": targets or {},
-			"note": note,
-			"pid": os.getpid(),
-		})
-
-	def _run(self) -> None:
-		try:
-			say("Mac-тест. Системный TUN пока не включаю.")
-			say(diagnostics())
-			self._publish("search", "boot", note="диагностика")
-			xray = find_xray()
-			if xray is None:
-				say("xray не найден. Запусти mac/fetch_xray.sh")
-				self._publish("down", "boot", note="нет xray")
-				return
-			if self._stop.is_set():
-				return
-			say("гружу подписку")
-			self._publish("search", "socks", note="подписка")
-			try:
-				nodes, errors = vpn_link.load_nodes(20)
-			except Exception as exc:
-				say("подписка: " + str(exc)[:200])
-				self._publish("down", "socks", note="подписка не открылась")
-				return
-			for err in errors:
-				say("подписка: " + err.split("http")[0][:180])
-			if not nodes:
-				say("узлов нет")
-				self._publish("down", "socks", note="узлов нет")
-				return
-			say(f"профилей {len(nodes)}. Ищу узел через SOCKS.")
-			session = w.XraySession(xray, 18080, 18081, True, tun=False, tun_route=False)
-			self.session = session
-			picked = None
-			tried = 0
-			seen: set[tuple[str, str]] = set()
-			for node in nodes:
-				if self._stop.is_set():
-					return
-				key = (node.host, vpn_link._sni(node))
-				if key in seen:
-					continue
-				seen.add(key)
-				tried += 1
-				if tried > 6:
-					break
-				say(f"проба {tried}/6: {node.name}")
-				self._publish("search", "socks", node.name, node.source or "")
-				try:
-					session.start(node, 2.0, XRAY_LOG)
-				except Exception as exc:
-					say("xray: " + str(exc)[:160])
-					continue
-				item = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 12, 18080)
-				say(f"socks cursor={item.klass} http={item.http} {int(item.ms)}мс")
-				if item.ok:
-					picked = node
-					break
-				session.stop()
-			if picked is None:
-				say("рабочий узел не найден")
-				self._publish("down", "socks", note="узел не найден")
-				return
-			gpt = vpn_link.probe_target(vpn_link._target_by_id("gpt"), 12, 18080)
-			yt = vpn_link.probe_target(vpn_link._target_by_id("youtube"), 12, 18080)
-			targets = {
-				"cursor": "ok",
-				"gpt": "ok" if gpt.ok else gpt.klass,
-				"youtube": "ok" if yt.ok else yt.klass,
-			}
-			say(f"держи SOCKS на 18080. Cursor ок. GPT={targets['gpt']}. YT={targets['youtube']}.")
-			say("системный туннель на Mac ещё не сделан: браузер сам через SOCKS не пойдёт.")
-			self._publish("up", "socks", picked.name, picked.source or "", targets, "socks only")
-			while not self._stop.is_set():
-				time.sleep(0.5)
-				if time.time() % 20 < 0.6:
-					check = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 12, 18080)
-					say("проверка cursor=" + check.klass)
-					targets["cursor"] = "ok" if check.ok else check.klass
-					self._publish(
-						"up" if check.ok else "down",
-						"socks",
-						picked.name,
-						picked.source or "",
-						targets,
-						"socks only",
-					)
-					if not check.ok:
-						break
-		finally:
-			if self.session is not None:
-				self.session.stop()
-				self.session = None
-			self._starting = False
-			if not self._stop.is_set():
-				self._publish("down", "off", note="сессия закончилась")
-			self._stop.set()

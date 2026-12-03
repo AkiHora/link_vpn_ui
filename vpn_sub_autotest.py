@@ -141,17 +141,102 @@ def _parse_share_link(line: str) -> NodeLink | None:
 	return NodeLink(name, scheme, line, uuid, host, port, params)
 
 
+def _xray_outbound_to_node(out: dict[str, Any], name: str) -> NodeLink | None:
+	if not isinstance(out, dict) or out.get("protocol") != "vless":
+		return None
+	vnext = (out.get("settings") or {}).get("vnext") or []
+	if not vnext or not isinstance(vnext[0], dict):
+		return None
+	srv = vnext[0]
+	host = str(srv.get("address") or "").strip()
+	try:
+		port = int(srv.get("port") or 0)
+	except (TypeError, ValueError):
+		return None
+	users = srv.get("users") or []
+	if not host or port <= 0 or not users or not isinstance(users[0], dict):
+		return None
+	u0 = users[0]
+	uuid = str(u0.get("id") or "").strip()
+	if not uuid:
+		return None
+	params: dict[str, str] = {
+		"encryption": str(u0.get("encryption") or "none"),
+	}
+	if u0.get("flow"):
+		params["flow"] = str(u0["flow"])
+	ss = out.get("streamSettings") or {}
+	if isinstance(ss, dict):
+		net = str(ss.get("network") or "tcp")
+		params["type"] = net
+		sec = str(ss.get("security") or "none")
+		params["security"] = sec
+		if sec == "reality":
+			rs = ss.get("realitySettings") or {}
+			if rs.get("serverName"):
+				params["sni"] = str(rs["serverName"])
+			if rs.get("fingerprint"):
+				params["fp"] = str(rs["fingerprint"])
+			if rs.get("publicKey"):
+				params["pbk"] = str(rs["publicKey"])
+			if rs.get("shortId"):
+				params["sid"] = str(rs["shortId"])
+			if rs.get("spiderX"):
+				params["spx"] = str(rs["spiderX"])
+		elif sec == "tls":
+			ts = ss.get("tlsSettings") or {}
+			if ts.get("serverName"):
+				params["sni"] = str(ts["serverName"])
+			if ts.get("fingerprint"):
+				params["fp"] = str(ts["fingerprint"])
+			if ts.get("allowInsecure"):
+				params["allowInsecure"] = "1"
+		if net == "ws":
+			ws = ss.get("wsSettings") or {}
+			if ws.get("path"):
+				params["path"] = str(ws["path"])
+			hdrs = ws.get("headers") or {}
+			if hdrs.get("Host"):
+				params["host"] = str(hdrs["Host"])
+		elif net == "grpc":
+			gs = ss.get("grpcSettings") or {}
+			if gs.get("serviceName"):
+				params["serviceName"] = str(gs["serviceName"])
+		elif net in ("xhttp", "splithttp"):
+			xs = ss.get("xhttpSettings") or {}
+			if xs.get("path"):
+				params["path"] = str(xs["path"])
+			if xs.get("mode"):
+				params["mode"] = str(xs["mode"])
+	label = name.strip() or f"{host}:{port}"
+	return NodeLink(label, "vless", f"vless://{uuid}@{host}:{port}", uuid, host, port, params)
+
+
+def _xray_json_to_nodes(data: Any) -> list[NodeLink]:
+	items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+	out_nodes: list[NodeLink] = []
+	for cfg in items:
+		if not isinstance(cfg, dict):
+			continue
+		rem = str(cfg.get("remarks") or cfg.get("name") or "").strip()
+		for ob in cfg.get("outbounds") or []:
+			node = _xray_outbound_to_node(ob, rem)
+			if node is not None:
+				out_nodes.append(node)
+				break
+	return out_nodes
+
+
 def _extract_nodes(text: str) -> list[NodeLink]:
 	nodes: list[NodeLink] = []
-	# JSON sing-box / xray subscription (редко у провайдеров)
-	if text.lstrip().startswith("{"):
+	# JSON xray subscription (массив конфигов как у Duck или одиночный конфиг)
+	stripped = text.lstrip()
+	if stripped.startswith(("[", "{")):
 		try:
-			data = json.loads(text)
-			if isinstance(data, dict) and "outbounds" in data:
-				raise ValueError(
-					"Подписка в формате готового JSON — используйте xray run -c вручную "
-					"или пришлите ссылку со списком vless://"
-				)
+			data = json.loads(stripped)
+			json_nodes = _xray_json_to_nodes(data)
+			if json_nodes:
+				return json_nodes
 		except json.JSONDecodeError:
 			pass
 	for line in re.split(r"[\r\n]+", text):
