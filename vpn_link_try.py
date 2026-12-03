@@ -18,6 +18,7 @@ from pathlib import Path
 
 import vpn_link
 import vpn_proxy_watchdog as w
+import vpn_selector as sel
 import vpn_sub_autotest as v
 
 VPN_DIR = Path(__file__).resolve().parent
@@ -275,56 +276,53 @@ def cleanup() -> None:
 		pass
 
 
-def _pick_node(xray: Path) -> tuple[v.NodeLink, w.XraySession] | None:
-	global session
+def _pick_pool(
+	xray: Path,
+	exclude_keys: set[str] | None = None,
+	force_refresh: bool = False,
+) -> list[v.NodeLink]:
 	say("ЖДИ. Гружу подписку. Happ не трогаю.")
-	nodes, errors = vpn_link.load_nodes(20)
+	nodes, errors, _from_cache = sel.load_nodes_cached(15.0, force=force_refresh, log_fn=say)
 	for err in errors:
 		say("подписка: " + err.split("http")[0][:180])
 	if not nodes:
 		say("Нод нет. Happ не трогал.")
+		return []
+
+	def _on_wave(batch: list[v.NodeLink], w_idx: int, w_total: int) -> None:
+		first = batch[0]
+		_publish("search", "socks", first.name, sub=first.source or "")
+
+	winners = sel.pick_best_nodes(
+		xray,
+		nodes,
+		batch_size=6,
+		max_waves=2,
+		probe_timeout=5.5,
+		exclude_keys=exclude_keys,
+		stop_check=_stopped,
+		log_fn=say,
+		on_wave=_on_wave,
+		xray_log=XRAY_LOG,
+	)
+	if not winners:
+		say("Ни один узел не открыл Cursor, ChatGPT и YouTube через SOCKS. Happ не трогал.")
+		return []
+	return [item.node for item in winners]
+
+
+def _pick_node(xray: Path) -> tuple[v.NodeLink, w.XraySession] | None:
+	global session
+	pool = _pick_pool(xray)
+	if not pool or session is None:
 		return None
-	say(f"профилей {len(nodes)}. Ищу узел, где Cursor отвечает через SOCKS. Это ещё не туннель.")
-	seen: set[tuple[str, str]] = set()
-	tried = 0
-	for node in nodes:
-		if _stopped():
-			say("Остановлено до отключения Happ.")
-			return None
-		key = (node.host, vpn_link._sni(node))
-		if key in seen:
-			continue
-		seen.add(key)
-		tried += 1
-		if tried > 6:
-			break
-		say(f"ЖДИ. Проба {tried}/6: {node.name} {node.host}")
-		_publish("search", "socks", node.name, sub=node.source or "")
-		try:
-			session.start(node, 2.0, XRAY_LOG)
-		except Exception as exc:
-			say("xray не стартовал: " + str(exc)[:240])
-			tail = ""
-			try:
-				tail = XRAY_LOG.read_text(encoding="utf-8", errors="replace")[-400:]
-			except OSError:
-				pass
-			if tail:
-				say(tail.replace("\n", " | ")[:300])
-			continue
-		results = vpn_link.probe_many(
-			(vpn_link._target_by_id("cursor"), vpn_link._target_by_id("gpt")),
-			10,
-			session.socks,
-		)
-		say("SOCKS " + "; ".join(_fmt(item) for item in results))
-		by_id = {item.target: item for item in results}
-		if by_id.get("cursor") and by_id["cursor"].ok and by_id.get("gpt") and by_id["gpt"].ok:
-			say(f"Узел годится для SOCKS: {node.name}. Дальше проверка уже через адаптер.")
-			return node, session
-		session.stop()
-	say("Ни один из шести узлов не открыл Cursor и ChatGPT через SOCKS. Happ не трогал.")
-	return None
+	node = pool[0]
+	try:
+		session.start(node, 2.0, XRAY_LOG)
+	except Exception as exc:
+		say("xray не стартовал: " + str(exc)[:240])
+		return None
+	return node, session
 
 
 def run() -> None:
@@ -343,149 +341,201 @@ def run() -> None:
 		say(result_text)
 		return
 	session = w.XraySession(xray, 18080, 18081, True, tun=True, tun_route=False)
-	picked = _pick_node(xray)
-	if picked is None or session is None:
+	failed_keys: set[str] = set()
+	pool = _pick_pool(xray)
+	if not pool or session is None:
 		result_text = result_text or "Рабочий узел не найден. Happ не трогал."
 		return
-	node, session = picked
-	idx = 0
-	for _ in range(15):
-		idx = _link_ifindex()
-		if idx:
-			break
-		time.sleep(0.4)
-	ifindex = idx
-	if not ifindex:
-		result_text = "Адаптер link-tun не появился. Happ не трогал."
-		say(result_text)
-		return
-	say(f"Адаптер link-tun есть, ifIndex={ifindex}. Маршрут по умолчанию на него ещё не ставлю.")
 	alias, hop = _gateway()
 	if not hop or hop == "0.0.0.0":
 		result_text = "Не вижу шлюз физического адаптера. Happ не трогаю, иначе uplink зациклится."
 		say(result_text)
 		return
 	say(f"Шлюз мимо туннелей: {alias} {hop}")
-	node_ip = node.host
-	proc = subprocess.run(
-		["route", "add", node_ip, "mask", "255.255.255.255", hop],
-		capture_output=True,
-		creationflags=subprocess.CREATE_NO_WINDOW,
-	)
-	say("маршрут до узла " + node_ip + " через " + hop + ": " + (_out(proc) or "ок"))
-	if _stopped():
-		result_text = "Остановлено до отключения Happ."
-		say(result_text)
-		return
-	say("ЖДИ. Отпускаю Happ. Связь может пропасть на несколько секунд.")
-	note = w.release_happ_tunnel()
-	if note.startswith("не отпущен"):
-		result_text = note + " Маршрут Link не включал."
-		say(result_text)
-		return
-	happ_stopped = True
-	if note:
-		say(note)
-	else:
-		say("Happ и так был выключен. Если проверка не пройдёт — включу его сам.")
-	proc = subprocess.run(
-		["route", "add", "0.0.0.0", "mask", "0.0.0.0", "0.0.0.0", "if", str(ifindex), "metric", "1"],
-		capture_output=True,
-		creationflags=subprocess.CREATE_NO_WINDOW,
-	)
-	say("маршрут по умолчанию в link-tun: " + (_out(proc) or "ок"))
-	dns = subprocess.run(
-		[
-			"powershell", "-NoProfile", "-Command",
-			"Set-DnsClientServerAddress -InterfaceAlias 'link-tun' -ServerAddresses '" + hop + "'",
-		],
-		capture_output=True,
-		creationflags=subprocess.CREATE_NO_WINDOW,
-	)
-	say("DNS link-tun = " + hop + " (" + (_out(dns) or "записан") + ")")
-	subprocess.run(
-		["ipconfig", "/flushdns"],
-		capture_output=True,
-		creationflags=subprocess.CREATE_NO_WINDOW,
-	)
-	say("маршруты сейчас:\n" + (_routes() or "пусто"))
-	say("ЖДИ. Проверяю агент Cursor уже без SOCKS, через адаптер.")
-	again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 12, None)
-	say("адаптер " + _fmt(again))
-	for attempt in range(3):
-		if again.ok or again.klass not in ("dns", "refused", "timeout"):
-			break
-		say("ЖДИ. Имя ещё не резолвится, повтор " + str(attempt + 1) + ". Это не откат.")
-		time.sleep(2)
-		again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 12, None)
-		say("повтор " + _fmt(again))
-	try:
-		tail = XRAY_LOG.read_text(encoding="utf-8", errors="replace")[-1200:]
-	except OSError:
-		tail = ""
-	if tail:
-		say("хвост xray: " + tail.replace("\n", " | ")[-500:])
-	if not again.ok:
-		probe_failed = True
-		result_text = (
-			"Cursor через адаптер не открылся: "
-			+ again.klass
-			+ (f" ({again.error})" if again.error else "")
-			+ ". Возвращаю Happ."
+
+	switches = 0
+	max_switches = 2
+	while not _stopped() and switches <= max_switches:
+		if not pool:
+			say("запасные узлы кончились — ищу новую волну")
+			session.stop()
+			pool = _pick_pool(xray, exclude_keys=failed_keys)
+			if not pool:
+				probe_failed = True
+				result_text = "Новый рабочий узел не найден."
+				say(result_text)
+				return
+		node = pool.pop(0)
+		_publish("search", "tun", node.name, sub=node.source or "")
+		if node_ip:
+			subprocess.run(
+				["route", "delete", node_ip],
+				capture_output=True,
+				creationflags=subprocess.CREATE_NO_WINDOW,
+			)
+		node_ip = node.host
+		proc = subprocess.run(
+			["route", "add", node_ip, "mask", "255.255.255.255", hop],
+			capture_output=True,
+			creationflags=subprocess.CREATE_NO_WINDOW,
 		)
-		say(result_text)
-		return
-	gpt = vpn_link.probe_target(vpn_link._target_by_id("gpt"), 12, None)
-	yt = vpn_link.probe_target(vpn_link._target_by_id("youtube"), 12, None)
-	say("адаптер " + _fmt(gpt) + "; " + _fmt(yt))
-	_publish(
-		"up",
-		"tun",
-		node.name,
-		{
-			"cursor": "ok" if again.ok else again.klass,
-			"gpt": "ok" if gpt.ok else gpt.klass,
-			"youtube": "ok" if yt.ok else yt.klass,
-		},
-		node.source or "",
-	)
-	result_text = (
-		"Link держит туннель. Это окно не закрывай: закроешь — верну Happ. "
-		f"Cursor ок. ChatGPT: {gpt.klass}. YouTube: {yt.klass}."
-	)
-	say(result_text)
-	_start_game_bypass()
-	fails = 0
-	next_probe = time.monotonic() + 20
-	while not _stopped():
-		time.sleep(0.5)
-		if _stopped():
-			break
-		if time.monotonic() < next_probe:
+		say("маршрут до узла " + node_ip + " через " + hop + ": " + (_out(proc) or "ок"))
+		try:
+			session.start(node, 2.0, XRAY_LOG)
+		except Exception as exc:
+			say("xray не стартовал: " + str(exc)[:240])
+			sel.record_failure(node)
+			failed_keys.add(sel.node_key(node))
+			switches += 1
 			continue
-		next_probe = time.monotonic() + 20
-		note = w.sync_zapret_routes()
-		if note:
-			say(note)
-		check = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 12, None)
-		say("проверка " + _fmt(check))
-		_publish(
-			"up" if check.ok else "down",
-			"tun",
-			node.name,
-			{"cursor": "ok" if check.ok else check.klass, "gpt": "ok" if gpt.ok else gpt.klass, "youtube": "ok" if yt.ok else yt.klass},
-			node.source or "",
-		)
-		if check.ok:
-			fails = 0
-			continue
-		fails += 1
-		if fails >= 2:
-			probe_failed = True
-			result_text = "Агент Cursor дважды не ответил через адаптер. Возвращаю Happ."
+		idx = 0
+		for _ in range(15):
+			idx = _link_ifindex()
+			if idx:
+				break
+			time.sleep(0.4)
+		ifindex = idx
+		if not ifindex:
+			result_text = "Адаптер link-tun не появился. Happ не трогал."
 			say(result_text)
 			return
-	result_text = "Остановлено из окна Link."
+		if not happ_stopped:
+			if _stopped():
+				result_text = "Остановлено до отключения Happ."
+				say(result_text)
+				return
+			say("ЖДИ. Отпускаю Happ. Связь может пропасть на несколько секунд.")
+			note = w.release_happ_tunnel()
+			if note.startswith("не отпущен"):
+				result_text = note + " Маршрут Link не включал."
+				say(result_text)
+				return
+			happ_stopped = True
+			if note:
+				say(note)
+			else:
+				say("Happ и так был выключен. Если проверка не пройдёт — включу его сам.")
+		subprocess.run(
+			["route", "delete", "0.0.0.0", "mask", "0.0.0.0", "0.0.0.0", "if", str(ifindex)],
+			capture_output=True,
+			creationflags=subprocess.CREATE_NO_WINDOW,
+		)
+		proc = subprocess.run(
+			["route", "add", "0.0.0.0", "mask", "0.0.0.0", "0.0.0.0", "if", str(ifindex), "metric", "1"],
+			capture_output=True,
+			creationflags=subprocess.CREATE_NO_WINDOW,
+		)
+		say("маршрут по умолчанию в link-tun: " + (_out(proc) or "ок"))
+		dns = subprocess.run(
+			[
+				"powershell", "-NoProfile", "-Command",
+				"Set-DnsClientServerAddress -InterfaceAlias 'link-tun' -ServerAddresses '" + hop + "'",
+			],
+			capture_output=True,
+			creationflags=subprocess.CREATE_NO_WINDOW,
+		)
+		say("DNS link-tun = " + hop + " (" + (_out(dns) or "записан") + ")")
+		subprocess.run(
+			["ipconfig", "/flushdns"],
+			capture_output=True,
+			creationflags=subprocess.CREATE_NO_WINDOW,
+		)
+		say("ЖДИ. Проверяю агент Cursor уже без SOCKS, через адаптер.")
+		again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
+		say("адаптер " + _fmt(again))
+		for attempt in range(2):
+			if again.ok or again.klass not in ("dns", "refused", "timeout"):
+				break
+			say("ЖДИ. Имя ещё не резолвится, повтор " + str(attempt + 1) + ". Это не откат.")
+			time.sleep(1.5)
+			again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
+			say("повтор " + _fmt(again))
+		if not again.ok:
+			say(f"Cursor не открылся через {node.name} — автопереключение")
+			sel.record_failure(node)
+			failed_keys.add(sel.node_key(node))
+			session.stop()
+			switches += 1
+			continue
+		extra = vpn_link.probe_many(
+			(vpn_link._target_by_id("gpt"), vpn_link._target_by_id("youtube")),
+			10,
+			None,
+		)
+		by_id = {it.target: it for it in extra}
+		gpt = by_id["gpt"]
+		yt = by_id["youtube"]
+		say("адаптер " + _fmt(gpt) + "; " + _fmt(yt))
+		sel.record_success(node, again.ms)
+		_publish(
+			"up",
+			"tun",
+			node.name,
+			{
+				"cursor": "ok",
+				"gpt": "ok" if gpt.ok else gpt.klass,
+				"youtube": "ok" if yt.ok else yt.klass,
+			},
+			node.source or "",
+		)
+		result_text = (
+			"Link держит туннель. "
+			f"Cursor ок. ChatGPT: {gpt.klass}. YouTube: {yt.klass}."
+		)
+		say(result_text)
+		_start_game_bypass()
+		fails = 0
+		need_failover = False
+		next_probe = time.monotonic() + 20
+		while not _stopped():
+			time.sleep(0.5)
+			if _stopped():
+				break
+			if time.monotonic() < next_probe:
+				continue
+			next_probe = time.monotonic() + 20
+			note = w.sync_zapret_routes()
+			if note:
+				say(note)
+			check = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
+			say("проверка " + _fmt(check))
+			if check.ok:
+				fails = 0
+				sel.record_success(node, check.ms)
+				_publish(
+					"up",
+					"tun",
+					node.name,
+					{"cursor": "ok", "gpt": "ok" if gpt.ok else gpt.klass, "youtube": "ok" if yt.ok else yt.klass},
+					node.source or "",
+				)
+				continue
+			fails += 1
+			_publish(
+				"search" if fails < 2 else "down",
+				"tun",
+				node.name,
+				{"cursor": check.klass, "gpt": "ok" if gpt.ok else gpt.klass, "youtube": "ok" if yt.ok else yt.klass},
+				node.source or "",
+			)
+			if fails >= 2:
+				say(f"узел {node.name} дважды не ответил — автопереключение")
+				need_failover = True
+				break
+		if _stopped():
+			result_text = "Остановлено из окна Link."
+			say(result_text)
+			return
+		if need_failover:
+			sel.record_failure(node)
+			failed_keys.add(sel.node_key(node))
+			session.stop()
+			switches += 1
+			continue
+		return
+
+	probe_failed = True
+	result_text = "Исчерпаны попытки автопереключения. Возвращаю Happ."
 	say(result_text)
 
 

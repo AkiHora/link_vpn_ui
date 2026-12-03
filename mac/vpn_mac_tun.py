@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 
 import vpn_link
 import vpn_proxy_watchdog as w
+import vpn_selector as sel
 import vpn_sub_autotest as v
 
 if not os.environ.get("SSL_CERT_FILE"):
@@ -368,102 +369,48 @@ def cleanup() -> None:
 	say("сеть возвращена")
 
 
-def _pick_node(xray: Path, phys_iface: str) -> v.NodeLink | None:
+def _pick_pool(
+	xray: Path,
+	phys_iface: str,
+	exclude_keys: set[str] | None = None,
+	force_refresh: bool = False,
+) -> list[v.NodeLink]:
 	say("гружу подписку")
 	_publish("search", "socks", note="подписка")
 	try:
-		nodes, errors = vpn_link.load_nodes(20)
+		nodes, errors, _from_cache = sel.load_nodes_cached(15.0, force=force_refresh, log_fn=say)
 	except Exception as exc:
 		say("подписка: " + str(exc)[:200])
 		_publish("down", "socks", note="подписка не открылась")
-		return None
+		return []
 	for err in errors:
 		say("подписка: " + err.split("http")[0][:180])
 	if not nodes:
 		say("узлов нет")
 		_publish("down", "socks", note="узлов нет")
-		return None
-	say(f"профилей {len(nodes)}. Ищу узел через SOCKS ({phys_iface}).")
-	# Чередуем подписки (round-robin), а медленные SMART-узлы сдвигаем в конец каждой группы
-	buckets: dict[str, list[v.NodeLink]] = {}
-	for n in nodes:
-		buckets.setdefault(n.source or "", []).append(n)
-	for k in buckets:
-		buckets[k].sort(key=lambda n: (1 if "smart" in (n.name or "").lower() else 0))
-	ordered: list[v.NodeLink] = []
-	keys = list(buckets.keys())
-	idx = 0
-	while any(buckets.values()):
-		k = keys[idx % len(keys)]
-		if buckets[k]:
-			ordered.append(buckets[k].pop(0))
-		idx += 1
+		return []
 
-	tried = 0
-	max_tries = 12
-	seen: set[tuple[str, str]] = set()
-	for node in ordered:
-		if _stopped():
-			return None
-		key = (node.host, vpn_link._sni(node))
-		if key in seen:
-			continue
-		seen.add(key)
-		tried += 1
-		if tried > max_tries:
-			break
-		say(f"проба {tried}/{max_tries}: {node.name} ({node.source or ''})")
-		_publish("search", "socks", node.name, node.source or "")
-		outbound = v._vless_to_xray_outbound(node)
-		outbound["tag"] = "proxy"
-		if phys_iface:
-			outbound.setdefault("streamSettings", {}).setdefault("sockopt", {})["interface"] = phys_iface
-		cfg = {
-			"log": {"loglevel": "warning", "error": str(XRAY_LOG)},
-			"inbounds": [
-				{"tag": "socks-in", "listen": "127.0.0.1", "port": 18080, "protocol": "socks", "settings": {"udp": True}}
-			],
-			"outbounds": [outbound, {"tag": "direct", "protocol": "freedom"}],
-			"routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}]},
-		}
-		XRAY_LOG.write_bytes(b"")
-		fd, cfg_path = tempfile.mkstemp(suffix=".json", prefix="linkvpn_mac_probe_")
-		os.close(fd)
-		Path(cfg_path).write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
-		env = dict(os.environ)
-		env["XRAY_LOCATION_ASSET"] = str(xray.parent)
-		proc = subprocess.Popen(
-			[str(xray), "run", "-c", cfg_path],
-			stdout=subprocess.DEVNULL,
-			stderr=subprocess.DEVNULL,
-			env=env,
-		)
-		try:
-			time.sleep(1.2)
-			if proc.poll() is not None:
-				say("xray socks умер сразу")
-				continue
-			item = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 5, 18080)
-			if not item.ok:
-				say(f"socks cursor={item.klass} http={item.http} {int(item.ms)}мс")
-				continue
-			yt = vpn_link.probe_target(vpn_link._target_by_id("youtube"), 5, 18080)
-			say(f"socks cursor=ok {int(item.ms)}мс, yt={yt.klass} {int(yt.ms)}мс")
-			if yt.ok:
-				return node
-		finally:
-			if proc.poll() is None:
-				proc.terminate()
-				try:
-					proc.wait(timeout=2)
-				except subprocess.TimeoutExpired:
-					proc.kill()
-			try:
-				os.remove(cfg_path)
-			except OSError:
-				pass
-	_publish("down", "socks", note="узел не найден")
-	return None
+	def _on_wave(batch: list[v.NodeLink], w_idx: int, w_total: int) -> None:
+		first = batch[0]
+		_publish("search", "socks", first.name, first.source or "", note=f"волна {w_idx}/{w_total}")
+
+	winners = sel.pick_best_nodes(
+		xray,
+		nodes,
+		phys_iface=phys_iface,
+		batch_size=6,
+		max_waves=2,
+		probe_timeout=5.5,
+		exclude_keys=exclude_keys,
+		stop_check=_stopped,
+		log_fn=say,
+		on_wave=_on_wave,
+		xray_log=XRAY_LOG,
+	)
+	if not winners:
+		_publish("down", "socks", note="узел не найден")
+		return []
+	return [w_item.node for w_item in winners]
 
 
 def _start_tun_xray(xray: Path, node: v.NodeLink, phys_iface: str) -> bool:
@@ -510,64 +457,105 @@ def run() -> int:
 		_publish("down", "boot", note="нет шлюза Wi-Fi")
 		return 1
 	say(f"физический шлюз: {_phys_iface} {_phys_gw}")
-	node = _pick_node(xray, _phys_iface)
-	if node is None:
+	failed_keys: set[str] = set()
+	pool = _pick_pool(xray, _phys_iface)
+	if not pool:
 		return 1
 	if _stopped():
 		return 0
-	_publish("search", "tun", node.name, node.source or "", note="поднимаю туннель")
+
 	_pause_happ()
-	if not _start_tun_xray(xray, node, _phys_iface):
-		_publish("down", "tun", node.name, node.source or "", note="utun не поднялся")
-		return 1
-	if not _setup_tun_routes(node.host, _phys_gw):
-		_publish("down", "tun", node.name, node.source or "", note="ошибка маршрутов")
-		return 1
-	time.sleep(1.0)
-	cur = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 12, None)
-	say(f"туннель cursor={cur.klass} http={cur.http} {int(cur.ms)}мс")
-	for attempt in range(2):
-		if cur.ok or cur.klass not in ("dns", "refused", "timeout"):
-			break
-		time.sleep(1.5)
-		cur = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 12, None)
-		say(f"повтор cursor={cur.klass} http={cur.http} {int(cur.ms)}мс")
-	if not cur.ok:
-		say("Cursor не ответил через туннель — откатываю сеть")
-		_publish("down", "tun", node.name, node.source or "", {"cursor": cur.klass}, note="туннель не прошёл проверку")
-		return 1
-	gpt = vpn_link.probe_target(vpn_link._target_by_id("gpt"), 12, None)
-	yt = vpn_link.probe_target(vpn_link._target_by_id("youtube"), 12, None)
-	targets = {
-		"cursor": "ok",
-		"gpt": "ok" if gpt.ok else gpt.klass,
-		"youtube": "ok" if yt.ok else yt.klass,
-	}
-	say(f"LinkVPN держит туннель {TUN_NAME}. Cursor=ok GPT={targets['gpt']} YT={targets['youtube']}")
-	_publish("up", "tun", node.name, node.source or "", targets)
-	fails = 0
-	next_probe = time.monotonic() + 20
-	while not _stopped():
-		time.sleep(0.4)
-		if _xray_proc is None or _xray_proc.poll() is not None:
-			say("xray остановился")
-			_publish("down", "tun", node.name, node.source or "", note="xray остановился")
-			return 1
-		if time.monotonic() < next_probe:
-			continue
-		next_probe = time.monotonic() + 20
-		check = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 12, None)
-		say(f"проверка cursor={check.klass} {int(check.ms)}мс")
-		targets["cursor"] = "ok" if check.ok else check.klass
-		_publish("up" if check.ok else "down", "tun", node.name, node.source or "", targets)
-		if check.ok:
-			fails = 0
-		else:
-			fails += 1
-			if fails >= 2:
-				say("Cursor дважды не ответил — снимаю туннель")
+	switches = 0
+	max_switches = 3
+	while not _stopped() and switches <= max_switches:
+		if not pool:
+			say("запасные узлы кончились — ищу новую волну")
+			_stop_xray()
+			pool = _pick_pool(xray, _phys_iface, exclude_keys=failed_keys)
+			if not pool:
 				return 1
-	return 0
+		node = pool.pop(0)
+		_publish("search", "tun", node.name, node.source or "", note="поднимаю туннель")
+		_stop_xray()
+		if not _start_tun_xray(xray, node, _phys_iface):
+			sel.record_failure(node)
+			failed_keys.add(sel.node_key(node))
+			switches += 1
+			continue
+		if not _setup_tun_routes(node.host, _phys_gw):
+			_publish("down", "tun", node.name, node.source or "", note="ошибка маршрутов")
+			return 1
+		time.sleep(0.9)
+		cur = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
+		say(f"туннель cursor={cur.klass} http={cur.http} {int(cur.ms)}мс")
+		for _ in range(2):
+			if cur.ok or cur.klass not in ("dns", "refused", "timeout"):
+				break
+			time.sleep(1.2)
+			cur = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
+			say(f"повтор cursor={cur.klass} http={cur.http} {int(cur.ms)}мс")
+		if not cur.ok:
+			say(f"Cursor не ответил через {node.name} — пробую следующий узел")
+			sel.record_failure(node)
+			failed_keys.add(sel.node_key(node))
+			switches += 1
+			continue
+
+		extra = vpn_link.probe_many(
+			(vpn_link._target_by_id("gpt"), vpn_link._target_by_id("youtube")),
+			10,
+			None,
+		)
+		by_id = {it.target: it for it in extra}
+		gpt = by_id["gpt"]
+		yt = by_id["youtube"]
+		targets = {
+			"cursor": "ok",
+			"gpt": "ok" if gpt.ok else gpt.klass,
+			"youtube": "ok" if yt.ok else yt.klass,
+		}
+		sel.record_success(node, cur.ms)
+		say(f"LinkVPN держит туннель {TUN_NAME}. Cursor=ok GPT={targets['gpt']} YT={targets['youtube']}")
+		_publish("up", "tun", node.name, node.source or "", targets)
+
+		fails = 0
+		need_failover = False
+		next_probe = time.monotonic() + 20
+		while not _stopped():
+			time.sleep(0.4)
+			if _xray_proc is None or _xray_proc.poll() is not None:
+				say("xray остановился — автопереключение")
+				need_failover = True
+				break
+			if time.monotonic() < next_probe:
+				continue
+			next_probe = time.monotonic() + 20
+			check = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
+			say(f"проверка cursor={check.klass} {int(check.ms)}мс")
+			targets["cursor"] = "ok" if check.ok else check.klass
+			if check.ok:
+				fails = 0
+				sel.record_success(node, check.ms)
+				_publish("up", "tun", node.name, node.source or "", targets)
+			else:
+				fails += 1
+				_publish("search" if fails < 2 else "down", "tun", node.name, node.source or "", targets)
+				if fails >= 2:
+					say(f"узел {node.name} дважды не ответил — автопереключение")
+					need_failover = True
+					break
+		if _stopped():
+			return 0
+		if need_failover:
+			sel.record_failure(node)
+			failed_keys.add(sel.node_key(node))
+			switches += 1
+			continue
+		return 0
+
+	say("исчерпаны попытки автопереключения — откатываю сеть")
+	_publish("down", "tun", note="нет рабочего узла")
+	return 1
 
 
 def main() -> int:

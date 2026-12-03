@@ -26,6 +26,13 @@ vpn_link_report.json
 vpn_link_report.txt
 vpn_link_ledger.json
 vpn_link_memory.json
+vpn_node_stats.json
+vpn_sub_cache.json
+mac/vpn_node_stats.json
+mac/vpn_sub_cache.json
+mac/vpn_mac_menubar.log
+mac/vpn_mac_panel.log
+mac/vpn_mac_run.log
 vpn_xray_last.log
 vpn_panel_engine.log
 vpn_panel_settings.json
