@@ -208,10 +208,10 @@ button.sw.on i { left: 21px; background: #6ef3d0; }
 
 SITES = (("gpt", "GPT"), ("youtube", "YouTube"), ("cursor", "Cursor"))
 AUTHOR_FILE = VPN_DIR / "LinkVPN.author"
-VERSION_FILE = VPN_DIR / "VERSION"
+VERSION_FILE = VPN_DIR / "VERSION_WIN"
 REPO_NAME = "link_vpn_ui"
 REPO_URL = "https://github.com/AkiHora/link_vpn_ui.git"
-VERSION_URL = f"https://raw.githubusercontent.com/AkiHora/{REPO_NAME}/master/VERSION"
+VERSION_URL = f"https://raw.githubusercontent.com/AkiHora/{REPO_NAME}/master/VERSION_WIN"
 _versions = {"local": "", "remote": "", "busy": False, "ok": False}
 
 
@@ -260,7 +260,10 @@ def _fetch_remote_version() -> str:
 
 
 def _version_tuple(text: str) -> tuple[int, ...] | None:
-	parts = text.split(".")
+	raw = text.strip()
+	if raw.startswith("W"):
+		raw = raw[1:]
+	parts = raw.split(".")
 	if not parts or not all(part.isdigit() for part in parts):
 		return None
 	return tuple(int(part) for part in parts)
@@ -293,13 +296,16 @@ def _refresh_versions() -> None:
 
 
 def _bump_version() -> str:
-	cur = _local_version()
-	parts = cur.split(".")
+	cur = _local_version().strip()
+	raw = cur[1:] if cur.startswith("W") else cur
+	parts = raw.split(".")
 	if len(parts) >= 1 and all(part.isdigit() for part in parts):
+		while len(parts) < 4:
+			parts.append("0")
 		parts[-1] = str(int(parts[-1]) + 1)
-		nxt = ".".join(parts)
+		nxt = "W" + ".".join(parts)
 	else:
-		nxt = "0.1.1"
+		nxt = "W0.1.3.1"
 	VERSION_FILE.write_text(nxt + "\n", encoding="utf-8")
 	_versions["local"] = nxt
 	return nxt

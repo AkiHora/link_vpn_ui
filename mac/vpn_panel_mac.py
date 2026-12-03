@@ -25,10 +25,10 @@ import vpn_link
 from vpn_mac_engine import Engine, read_status
 
 AUTHOR_FILE = ROOT / "LinkVPN.author"
-VERSION_FILE = ROOT / "VERSION"
+VERSION_FILE = MAC_DIR / "VERSION_MAC"
 REPO_NAME = "link_vpn_ui"
 REPO_URL = "https://github.com/AkiHora/link_vpn_ui.git"
-VERSION_URL = f"https://raw.githubusercontent.com/AkiHora/{REPO_NAME}/master/VERSION"
+VERSION_URL = f"https://raw.githubusercontent.com/AkiHora/{REPO_NAME}/master/mac/VERSION_MAC"
 UI_PORT = 8792
 _versions = {"local": "", "remote": "", "busy": False, "ok": False}
 _faces: list["Face"] = []
@@ -224,7 +224,10 @@ def _fetch_remote_version() -> str:
 
 
 def _version_tuple(text: str) -> tuple[int, ...] | None:
-	parts = text.split(".")
+	raw = text.strip()
+	if raw.startswith("mac/"):
+		raw = raw[4:]
+	parts = raw.split(".")
 	if not parts or not all(part.isdigit() for part in parts):
 		return None
 	return tuple(int(part) for part in parts)
