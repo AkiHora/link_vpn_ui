@@ -443,7 +443,7 @@ def run() -> None:
 		say("ЖДИ. Проверяю агент Cursor уже без SOCKS, через адаптер.")
 		again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
 		say("адаптер " + _fmt(again))
-		for attempt in range(2):
+		for attempt in range(5):
 			if again.ok or again.klass not in ("dns", "refused", "timeout"):
 				break
 			say("ЖДИ. Имя ещё не резолвится, повтор " + str(attempt + 1) + ". Это не откат.")
