@@ -294,22 +294,30 @@ def start_happ_service() -> str:
 
 
 def clear_dead_link_proxy() -> bool:
-	"""Если системный прокси смотрит на наш порт, а слушать там некому — выключить."""
+	"""Если системный прокси Windows смотрит на любой мёртвый локальный порт (127.0.0.1/localhost) — выключить."""
+	import socket
+	import urllib.parse
+
 	key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 	try:
 		with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_QUERY_VALUE) as key:
 			enabled = int(winreg.QueryValueEx(key, "ProxyEnable")[0])
-			server = str(winreg.QueryValueEx(key, "ProxyServer")[0])
+			server = str(winreg.QueryValueEx(key, "ProxyServer")[0]).strip()
 	except (OSError, ValueError):
 		return False
-	if not enabled or server not in (f"127.0.0.1:{DEFAULT_HTTP}", f"127.0.0.1:{DEFAULT_SOCKS}"):
+	if not enabled or not server:
 		return False
-	import socket
-
+	# Может быть "127.0.0.1:10808", "http://127.0.0.1:3067" или "http=127.0.0.1:8080;https=127.0.0.1:8080"
+	first = server.split(";")[0].split("=")[-1].strip()
+	parsed = urllib.parse.urlparse(first if "://" in first else "http://" + first)
+	host = (parsed.hostname or "").lower()
+	port = parsed.port
+	if host not in ("127.0.0.1", "localhost") or not port:
+		return False
 	sock = socket.socket()
-	sock.settimeout(0.3)
+	sock.settimeout(0.35)
 	try:
-		listening = sock.connect_ex(("127.0.0.1", DEFAULT_HTTP)) == 0
+		listening = sock.connect_ex(("127.0.0.1", int(port))) == 0
 	finally:
 		sock.close()
 	if listening:
@@ -318,59 +326,6 @@ def clear_dead_link_proxy() -> bool:
 		winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
 	notify_proxy_change()
 	return True
-
-
-def clear_dead_cursor_proxy() -> str:
-	"""Если в settings.json Cursor прописан мёртвый локальный http.proxy — убрать его (с бэкапом)."""
-	import re
-	import socket
-	import urllib.parse
-
-	cands: list[Path] = []
-	if os.name == "nt":
-		appdata = os.environ.get("APPDATA", "")
-		if appdata:
-			cands.append(Path(appdata) / "Cursor" / "User" / "settings.json")
-	elif sys.platform == "darwin":
-		cands.append(Path.home() / "Library" / "Application Support" / "Cursor" / "User" / "settings.json")
-		sudo_user = os.environ.get("SUDO_USER", "")
-		if sudo_user:
-			cands.append(Path("/Users") / sudo_user / "Library" / "Application Support" / "Cursor" / "User" / "settings.json")
-
-	for cfg in cands:
-		if not cfg.is_file():
-			continue
-		try:
-			raw = cfg.read_text(encoding="utf-8")
-			data = json.loads(raw)
-		except (OSError, json.JSONDecodeError):
-			continue
-		if not isinstance(data, dict):
-			continue
-		proxy = str(data.get("http.proxy") or "").strip()
-		if not proxy:
-			continue
-		parsed = urllib.parse.urlparse(proxy if "://" in proxy else "http://" + proxy)
-		host = (parsed.hostname or "").lower()
-		port = parsed.port
-		if host not in ("127.0.0.1", "localhost") or not port:
-			continue
-		sock = socket.socket()
-		sock.settimeout(0.35)
-		try:
-			alive = sock.connect_ex(("127.0.0.1", int(port))) == 0
-		finally:
-			sock.close()
-		if alive:
-			continue
-		try:
-			cfg.with_name(cfg.name + ".linkvpn.bak").write_text(raw, encoding="utf-8")
-			data.pop("http.proxy", None)
-			cfg.write_text(json.dumps(data, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
-			return f"убрал мёртвый http.proxy ({proxy}) из Cursor settings.json"
-		except OSError:
-			continue
-	return ""
 
 
 def build_runtime_config(

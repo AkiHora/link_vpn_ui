@@ -331,10 +331,8 @@ def run() -> None:
 	say("Happ-адаптер: " + ("поднят" if w.happ_tunnel_up() else "выключен"))
 	say("Запрет winws: " + ("запущен" if w.zapret_running() else "не запущен"))
 	say("маршруты по умолчанию:\n" + (_routes() or "пусто"))
-	w.clear_dead_link_proxy()
-	cur_proxy_note = w.clear_dead_cursor_proxy()
-	if cur_proxy_note:
-		say(cur_proxy_note)
+	if w.clear_dead_link_proxy():
+		say("выключил мёртвый локальный системный прокси Windows")
 	if _stopped():
 		result_text = "Остановлено до начала. Сеть не менял."
 		return
