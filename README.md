@@ -2,6 +2,8 @@
 
 LinkVPN — интерфейс-проводник к подписке VPN.
 
+Иконки приложения (Windows и macOS): **[docs/APP_ICON_GUIDE.md](docs/APP_ICON_GUIDE.md)** — как сделать и настроить иконку, закрепление в Пуске, WebView2/IE11, AppID, .icns, menu bar. Перед любыми правками с иконками читать этот файл.
+
 ## Windows
 
 ```powershell
