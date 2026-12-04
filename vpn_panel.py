@@ -942,12 +942,22 @@ def main() -> None:
 		Face(engine)
 
 	def _closed(*_a) -> None:
-		engine.stop()
+		threading.Thread(target=engine.stop, daemon=True).start()
+		threading.Timer(0.6, lambda: os._exit(0)).start()
 
 	try:
 		app.native.on("closed", _closed)
 	except Exception:
 		app.on_shutdown(_closed)
+
+	if sys.platform == "win32":
+		app.native.start_args["gui"] = "edgechromium"
+		wv_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "LinkVPN" / "WebView2"
+		try:
+			wv_dir.mkdir(parents=True, exist_ok=True)
+			app.native.start_args["storage_path"] = str(wv_dir)
+		except OSError:
+			pass
 
 	threading.Thread(target=vpn_win.watch_window_icon, daemon=True).start()
 	icon = str(vpn_win.ICON_ICO) if vpn_win.ICON_ICO.is_file() else None

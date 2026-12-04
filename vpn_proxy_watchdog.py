@@ -320,6 +320,59 @@ def clear_dead_link_proxy() -> bool:
 	return True
 
 
+def clear_dead_cursor_proxy() -> str:
+	"""Если в settings.json Cursor прописан мёртвый локальный http.proxy — убрать его (с бэкапом)."""
+	import re
+	import socket
+	import urllib.parse
+
+	cands: list[Path] = []
+	if os.name == "nt":
+		appdata = os.environ.get("APPDATA", "")
+		if appdata:
+			cands.append(Path(appdata) / "Cursor" / "User" / "settings.json")
+	elif sys.platform == "darwin":
+		cands.append(Path.home() / "Library" / "Application Support" / "Cursor" / "User" / "settings.json")
+		sudo_user = os.environ.get("SUDO_USER", "")
+		if sudo_user:
+			cands.append(Path("/Users") / sudo_user / "Library" / "Application Support" / "Cursor" / "User" / "settings.json")
+
+	for cfg in cands:
+		if not cfg.is_file():
+			continue
+		try:
+			raw = cfg.read_text(encoding="utf-8")
+			data = json.loads(raw)
+		except (OSError, json.JSONDecodeError):
+			continue
+		if not isinstance(data, dict):
+			continue
+		proxy = str(data.get("http.proxy") or "").strip()
+		if not proxy:
+			continue
+		parsed = urllib.parse.urlparse(proxy if "://" in proxy else "http://" + proxy)
+		host = (parsed.hostname or "").lower()
+		port = parsed.port
+		if host not in ("127.0.0.1", "localhost") or not port:
+			continue
+		sock = socket.socket()
+		sock.settimeout(0.35)
+		try:
+			alive = sock.connect_ex(("127.0.0.1", int(port))) == 0
+		finally:
+			sock.close()
+		if alive:
+			continue
+		try:
+			cfg.with_name(cfg.name + ".linkvpn.bak").write_text(raw, encoding="utf-8")
+			data.pop("http.proxy", None)
+			cfg.write_text(json.dumps(data, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+			return f"убрал мёртвый http.proxy ({proxy}) из Cursor settings.json"
+		except OSError:
+			continue
+	return ""
+
+
 def build_runtime_config(
 	outbound: dict[str, Any],
 	socks_port: int,

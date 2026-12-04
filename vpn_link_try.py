@@ -332,6 +332,9 @@ def run() -> None:
 	say("Запрет winws: " + ("запущен" if w.zapret_running() else "не запущен"))
 	say("маршруты по умолчанию:\n" + (_routes() or "пусто"))
 	w.clear_dead_link_proxy()
+	cur_proxy_note = w.clear_dead_cursor_proxy()
+	if cur_proxy_note:
+		say(cur_proxy_note)
 	if _stopped():
 		result_text = "Остановлено до начала. Сеть не менял."
 		return

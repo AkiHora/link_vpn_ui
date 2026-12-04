@@ -457,6 +457,9 @@ def run() -> int:
 		_publish("down", "boot", note="нет шлюза Wi-Fi")
 		return 1
 	say(f"физический шлюз: {_phys_iface} {_phys_gw}")
+	cur_proxy_note = w.clear_dead_cursor_proxy()
+	if cur_proxy_note:
+		say(cur_proxy_note)
 	failed_keys: set[str] = set()
 	pool = _pick_pool(xray, _phys_iface)
 	if not pool:
