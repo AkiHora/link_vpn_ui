@@ -15,6 +15,7 @@ from pathlib import Path
 
 from nicegui import app, ui
 
+import vpn_close_guard
 import vpn_link
 import vpn_proxy_watchdog
 import vpn_win
@@ -25,6 +26,7 @@ PID_FILE = VPN_DIR / "vpn_proxy_watchdog.pid"
 TRY_PID = VPN_DIR / "vpn_link_try.pid"
 TRY_STOP = VPN_DIR / "vpn_link_try.stop"
 ENGINE_LOG = VPN_DIR / "vpn_panel_engine.log"
+CONFIRM_CLOSE_FLAG = VPN_DIR / "vpn_panel_confirm_close.flag"
 UI_PORT = 8791
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -847,6 +849,7 @@ class Face:
 	def paint(self) -> None:
 		engine = self.engine
 		on = engine.running()
+		vpn_close_guard.sync_close_confirm(CONFIRM_CLOSE_FLAG, on or engine._starting)
 		status = _read_status() if on else {}
 		state = str(status.get("state") or "")
 		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
@@ -936,6 +939,8 @@ def main() -> None:
 	if not vpn_win.claim_single_instance():
 		return
 	vpn_win.prepare_windows_app()
+	vpn_close_guard.sync_close_confirm(CONFIRM_CLOSE_FLAG, False)
+	vpn_close_guard.install_close_guard(CONFIRM_CLOSE_FLAG)
 	engine = Engine()
 
 	@ui.page("/")
@@ -943,6 +948,7 @@ def main() -> None:
 		Face(engine)
 
 	def _closed(*_a) -> None:
+		vpn_close_guard.sync_close_confirm(CONFIRM_CLOSE_FLAG, False)
 		threading.Thread(target=engine.stop, daemon=True).start()
 		threading.Timer(0.6, lambda: os._exit(0)).start()
 

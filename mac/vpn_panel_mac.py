@@ -21,11 +21,13 @@ if str(ROOT) not in sys.path:
 if str(MAC_DIR) not in sys.path:
 	sys.path.insert(0, str(MAC_DIR))
 
+import vpn_close_guard
 import vpn_link
 from vpn_mac_engine import Engine, read_status
 
 AUTHOR_FILE = ROOT / "LinkVPN.author"
 VERSION_FILE = MAC_DIR / "VERSION_MAC"
+CONFIRM_CLOSE_FLAG = MAC_DIR / "vpn_panel_confirm_close.flag"
 REPO_NAME = "link_vpn_ui"
 REPO_URL = "https://github.com/AkiHora/link_vpn_ui.git"
 VERSION_URL = f"https://raw.githubusercontent.com/AkiHora/{REPO_NAME}/master/mac/VERSION_MAC"
@@ -498,6 +500,7 @@ class Face:
 	def paint(self) -> None:
 		on = self.engine.running()
 		starting = self.engine._starting
+		vpn_close_guard.sync_close_confirm(CONFIRM_CLOSE_FLAG, on or starting)
 		status = read_status()
 		state = str(status.get("state") or "")
 		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
@@ -589,6 +592,8 @@ class Face:
 def main() -> None:
 	if sys.platform != "darwin":
 		print("это Mac-сборка; на этой системе запускай обычный vpn_panel.py", file=sys.stderr)
+	vpn_close_guard.sync_close_confirm(CONFIRM_CLOSE_FLAG, False)
+	vpn_close_guard.install_close_guard(CONFIRM_CLOSE_FLAG)
 	engine = Engine()
 
 	@ui.page("/")
@@ -596,6 +601,7 @@ def main() -> None:
 		Face(engine)
 
 	def _closed(*_a) -> None:
+		vpn_close_guard.sync_close_confirm(CONFIRM_CLOSE_FLAG, False)
 		engine.stop()
 
 	try:

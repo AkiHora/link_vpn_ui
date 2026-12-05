@@ -36,6 +36,8 @@ mac/vpn_mac_run.log
 vpn_xray_last.log
 vpn_panel_engine.log
 vpn_panel_settings.json
+vpn_panel_confirm_close.flag
+mac/vpn_panel_confirm_close.flag
 vpn_cursor_diag.txt
 vpn_cursor_diag.json
 mac/vpn_mac_progress.txt
