@@ -145,9 +145,15 @@ def _summary(body: dict[str, Any]) -> str:
 	return " | ".join(str(x) for x in bits)
 
 
+def _opener() -> urllib.request.OpenerDirector:
+	# Иначе при залипшем ProxyEnable на 127.0.0.1:dead получаем WinError 10061
+	# и думаем, что «ntfy недоступен».
+	return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _post(url: str, data: bytes, headers: dict[str, str], timeout: float) -> str:
 	req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-	with urllib.request.urlopen(req, timeout=timeout) as resp:
+	with _opener().open(req, timeout=timeout) as resp:
 		return resp.read().decode("utf-8", "replace")
 
 
@@ -194,6 +200,13 @@ def _send_ntfy(body: dict[str, Any], timeout: float) -> None:
 
 
 def send(note: str = "", timeout: float = 15.0) -> str:
+	# Туннель часто оставляет мёртвый user-proxy — мешает и отчёту, и «нету интернета».
+	try:
+		import vpn_proxy_watchdog as w
+
+		w.clear_dead_link_proxy()
+	except Exception:
+		pass
 	body = pack(note)
 	local = save_local(body)
 	hook = _webhook()
@@ -214,7 +227,10 @@ def send(note: str = "", timeout: float = 15.0) -> str:
 	except urllib.error.HTTPError as exc:
 		return f"HTTP {exc.code}; локально {local.name}"
 	except urllib.error.URLError as exc:
-		return f"сеть: {exc.reason}; локально {local.name}"
+		reason = str(exc.reason)
+		if "10061" in reason:
+			return f"прокси/порт мёртв (10061); локально {local.name}"
+		return f"сеть: {reason}; локально {local.name}"
 	except OSError as exc:
 		return f"сбой: {exc}; локально {local.name}"
 
