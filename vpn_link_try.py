@@ -427,20 +427,35 @@ def run() -> None:
 			creationflags=subprocess.CREATE_NO_WINDOW,
 		)
 		say("маршрут по умолчанию в link-tun: " + (_out(proc) or "ок"))
+		# Болезнь: DNS=LAN-шлюз. С default→link-tun резолв через роутер
+		# на части машин даёт dns timeout (см. отчёт LAPTOP-RL514A20).
+		# Лечим: публичные DNS на TUN → xray dns-out → узел, без домашнего роутера.
+		dns_list = ",".join(w.TUN_DNS_SERVERS)
 		dns = subprocess.run(
 			[
 				"powershell", "-NoProfile", "-Command",
-				"Set-DnsClientServerAddress -InterfaceAlias 'link-tun' -ServerAddresses '" + hop + "'",
+				"Set-DnsClientServerAddress -InterfaceAlias 'link-tun' "
+				f"-ServerAddresses @({','.join(repr(s) for s in w.TUN_DNS_SERVERS)})",
 			],
 			capture_output=True,
 			creationflags=subprocess.CREATE_NO_WINDOW,
 		)
-		say("DNS link-tun = " + hop + " (" + (_out(dns) or "записан") + ")")
+		say("DNS link-tun = " + dns_list + " через туннель (" + (_out(dns) or "записан") + ")")
 		subprocess.run(
 			["ipconfig", "/flushdns"],
 			capture_output=True,
 			creationflags=subprocess.CREATE_NO_WINDOW,
 		)
+		# Ранний сигнал, если резолв всё ещё мёртв (не ждать минут проб).
+		import socket as _socket
+
+		for name in ("chatgpt.com", "www.youtube.com", "agentn.api5.cursor.sh"):
+			try:
+				infos = _socket.getaddrinfo(name, 443, _socket.AF_INET, _socket.SOCK_STREAM)
+				ips = ", ".join(sorted({ai[4][0] for ai in infos})[:3])
+				say(f"DNS check {name} → {ips}")
+			except OSError as exc:
+				say(f"DNS check {name} FAIL: {exc}")
 		say("ЖДИ. Проверяю агент Cursor уже без SOCKS, через адаптер.")
 		again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
 		say("адаптер " + _fmt(again))

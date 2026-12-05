@@ -124,6 +124,13 @@ ZAPRET_BYPASS = (
 ZAPRET_PROXY_FORCE = (
 	"192.178.0.0/15",
 )
+# DNS на link-tun: НЕ LAN-шлюз. Резолв через роутер с TUN default route
+# машинозависим (на части ПК — сплошные dns timeout). Публичные резолверы
+# идут в туннель осознанно; UDP/53 в xray уходит в dns-out.
+TUN_DNS_SERVERS = (
+	"1.1.1.1",
+	"8.8.8.8",
+)
 ZAPRET_MODE_FILE = VPN_DIR / "vpn_link_zapret_mode.txt"
 _zapret_route_mode: bool | None = None
 _zapret_block_logged = False
@@ -344,6 +351,14 @@ def build_runtime_config(
 	direct_iface: str = "",
 ) -> dict[str, Any]:
 	rules: list[dict[str, Any]] = [
+		# Только DNS с клиентских inbound. Без inboundTag dns-out зациклится на :53.
+		{
+			"type": "field",
+			"inboundTag": ["tun-in", "socks-in", "http-in"],
+			"port": "53",
+			"network": "udp,tcp",
+			"outboundTag": "dns-out",
+		},
 		{"type": "field", "ip": ["geoip:private", "100.64.0.0/10"], "outboundTag": "direct"},
 		{
 			"type": "field",
@@ -432,12 +447,13 @@ def build_runtime_config(
 		if iface:
 			# Иначе freedom берёт адрес link-tun и прямой трафик зацикливается, Запрет его не видит.
 			direct["streamSettings"] = {"sockopt": {"interface": iface}}
-	return {
+	cfg: dict[str, Any] = {
 		"log": {"loglevel": "warning"},
 		"inbounds": inbounds,
 		"outbounds": [
 			outbound,
 			direct,
+			{"tag": "dns-out", "protocol": "dns"},
 			{"tag": "block", "protocol": "blackhole"},
 		],
 		"routing": {
@@ -447,6 +463,13 @@ def build_runtime_config(
 			"rules": rules,
 		},
 	}
+	if tun:
+		# Резолверы для dns-out; сами запросы к ним пойдут в proxy (не private).
+		cfg["dns"] = {
+			"servers": list(TUN_DNS_SERVERS),
+			"queryStrategy": "UseIPv4",
+		}
+	return cfg
 
 
 def write_status(data: dict[str, Any]) -> None:

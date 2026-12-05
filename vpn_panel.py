@@ -223,6 +223,7 @@ _versions = {
 	"phase": "idle",  # idle | checking | done | error
 	"error": "",
 	"ahead": 0,
+	"dirty": False,
 }
 _version_lock = threading.Lock()
 
@@ -320,6 +321,11 @@ def _commits_ahead() -> int:
 	return ahead
 
 
+def _working_tree_dirty() -> bool:
+	code, text = _cmd(["git", "status", "--porcelain"])
+	return code == 0 and bool(text.strip())
+
+
 def _version_tuple(text: str) -> tuple[int, ...] | None:
 	raw = text.strip()
 	if raw.startswith("W"):
@@ -362,9 +368,11 @@ def _version_hint() -> str:
 		local = _versions.get("local") or ""
 		remote = _versions.get("remote") or ""
 		if local and remote and local != remote:
-			return "локально новее — нажми залить (отправка в git)"
+			return "локально новее — нажми залить"
 		if int(_versions.get("ahead") or 0) > 0:
 			return "есть незапушенные коммиты — нажми залить"
+		if _versions.get("dirty"):
+			return "есть незалитые правки — нажми залить"
 		return "уже совпадает с гитом"
 	return ""
 
@@ -384,12 +392,14 @@ def _refresh_versions() -> None:
 			_versions["ok"] = False
 			_versions["phase"] = "error"
 			_versions["ahead"] = 0
+			_versions["dirty"] = _working_tree_dirty()
 		else:
 			_versions["remote"] = ver
 			_versions["error"] = ""
 			_versions["ok"] = True
 			_versions["phase"] = "done"
 			_versions["ahead"] = _commits_ahead()
+			_versions["dirty"] = _working_tree_dirty()
 	finally:
 		_versions["busy"] = False
 		_version_lock.release()

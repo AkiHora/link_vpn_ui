@@ -9,6 +9,8 @@ LinkVPN.task.xml
 LinkVPN.task.ps1
 LinkVPN.lnk
 *.pid
+vpn_link_try.stop
+vpn_link_try.pid
 __pycache__/
 *.log
 *.err
