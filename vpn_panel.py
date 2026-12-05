@@ -223,6 +223,7 @@ _versions = {
 	"phase": "idle",  # idle | checking | done | error
 	"error": "",
 }
+_version_lock = threading.Lock()
 
 
 def _author() -> bool:
@@ -327,7 +328,7 @@ def _version_hint() -> str:
 
 
 def _refresh_versions() -> None:
-	if _versions["busy"]:
+	if not _version_lock.acquire(blocking=False):
 		return
 	_versions["busy"] = True
 	_versions["phase"] = "checking"
@@ -347,6 +348,7 @@ def _refresh_versions() -> None:
 			_versions["phase"] = "done"
 	finally:
 		_versions["busy"] = False
+		_version_lock.release()
 
 
 def _bump_version() -> str:
@@ -669,11 +671,16 @@ class Face:
 		self._sub_busy: set[str] = set()
 		self._srv_text = ""
 		self._swap_until = 0.0
-		self._role_busy = False
-		self._role_msg = ""
-		self._role_shown = ""
+		# settings jobs: None | "upload" | "report" (проверка версий — отдельно в _versions)
+		self._job: str | None = None
+		self._job_msg = ""
+		self._job_until = 0.0
+		self._hint_shown = ""
 		self._ver_shown = ""
 		self._ver_new = False
+		self._check_shown = ""
+		self._role_cap = ""
+		self._report_cap = ""
 		self._clock_key: tuple[str, str] | None = None
 		self._clock_epoch: float | None = None
 		ui.add_head_html(
@@ -771,7 +778,7 @@ class Face:
 					rep.props("type=button")
 					rep.on("click", self._report)
 					with rep:
-						ui.label("отчёт")
+						self.report_label = ui.label("отчёт")
 					self.role_hint = ui.label("").classes("miss")
 		_faces.append(self)
 		timer = ui.timer(0.4, self._tick)
@@ -851,43 +858,54 @@ class Face:
 			self.srvbox.classes(remove="swap")
 
 	def _check_versions(self) -> None:
-		if _versions["busy"]:
+		if _versions["busy"] or _version_lock.locked():
 			return
-		_versions["phase"] = "checking"
-		_versions["error"] = ""
 		self._ver_shown = ""
+		self._hint_shown = ""
 		threading.Thread(target=_refresh_versions, daemon=True).start()
 
+	def _begin_job(self, name: str, waiting: str) -> bool:
+		if self._job:
+			return False
+		self._job = name
+		self._job_msg = waiting
+		self._job_until = 0.0
+		self._hint_shown = ""
+		return True
+
+	def _finish_job(self, msg: str) -> None:
+		self._job = None
+		self._job_msg = msg[:140]
+		self._job_until = time.time() + 12
+		self._hint_shown = ""
+
 	def _role(self) -> None:
-		if self._role_busy:
-			return
-		self._role_busy = True
-		self._role_msg = "секунду"
 		author = _author()
+		waiting = "заливаю…" if author else "обновляю…"
+		if not self._begin_job("upload", waiting):
+			return
 		threading.Thread(target=self._role_work, args=(author,), daemon=True).start()
 
 	def _role_work(self, author: bool) -> None:
 		try:
-			self._role_msg = _upload() if author else _update()
+			msg = _upload() if author else _update()
 		except Exception as exc:
-			self._role_msg = str(exc)[:140]
-		self._role_busy = False
+			msg = str(exc)[:140]
+		self._finish_job(msg)
 
 	def _report(self) -> None:
-		if self._role_busy:
+		if not self._begin_job("report", "шлю отчёт…"):
 			return
-		self._role_busy = True
-		self._role_msg = "собираю отчёт"
 		threading.Thread(target=self._report_work, daemon=True).start()
 
 	def _report_work(self) -> None:
 		try:
 			import vpn_report
 
-			self._role_msg = vpn_report.send("")[:140]
+			msg = vpn_report.send("")[:140]
 		except Exception as exc:
-			self._role_msg = str(exc)[:140]
-		self._role_busy = False
+			msg = str(exc)[:140]
+		self._finish_job(msg)
 
 	def _vpn_name(self, node: str, published: str) -> str:
 		if published:
@@ -976,27 +994,38 @@ class Face:
 		else:
 			self.vpn.set_text("")
 			self._show_server("поиск", False, True)
-		ver_hint = _version_hint()
-		phase_now = str(_versions.get("phase") or "idle")
-		if phase_now in ("checking", "error") or (phase_now == "done" and not self._role_msg):
-			hint = ver_hint
+		phase = str(_versions.get("phase") or "idle")
+		# Одна строка статуса: текущая работа → короткий результат → подсказка по версиям.
+		if self._job:
+			hint = self._job_msg
+		elif self._job_msg and time.time() < self._job_until:
+			hint = self._job_msg
+		elif phase == "checking":
+			hint = "спрашиваю GitHub…"
 		else:
-			hint = self._role_msg or ver_hint
-		if self._role_shown != hint:
-			self._role_shown = hint
+			hint = _version_hint()
+		if self._hint_shown != hint:
+			self._hint_shown = hint
 			self.role_hint.set_text(hint)
+
+		check_caption = "жду…" if phase == "checking" else "проверить"
+		if self._check_shown != check_caption:
+			self._check_shown = check_caption
+			self.check_label.set_text(check_caption)
+
+		role_idle = "залить" if _author() else "обновить"
+		role_caption = "заливаю…" if self._job == "upload" else role_idle
+		if self._role_cap != role_caption:
+			self._role_cap = role_caption
+			self.role_label.set_text(role_caption)
+
+		report_caption = "шлю…" if self._job == "report" else "отчёт"
+		if self._report_cap != report_caption:
+			self._report_cap = report_caption
+			self.report_label.set_text(report_caption)
+
 		line = _version_line()
 		newer = _remote_newer()
-		phase = str(_versions.get("phase") or "idle")
-		check_caption = {
-			"checking": "жду…",
-			"done": "готово",
-			"error": "ошибка",
-		}.get(phase, "проверить")
-		if getattr(self, "_check_shown", None) != check_caption:
-			self._check_shown = check_caption
-			if hasattr(self, "check_label"):
-				self.check_label.set_text(check_caption)
 		ver_key = (line, newer, phase, str(_versions.get("error") or ""))
 		if self._ver_shown != line or self._ver_new != newer or getattr(self, "_ver_key", None) != ver_key:
 			self._ver_shown = line
