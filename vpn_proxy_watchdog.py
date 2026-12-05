@@ -84,12 +84,12 @@ def load_nodes(timeout: float) -> list[v.NodeLink]:
 
 # Эти имена Запрет уже чинит на прямом проводе (winws, general ALT).
 # Их нельзя уводить в туннель: иначе winws видит только SNI сервера VPN.
+# ytimg/ggpht сюда не входят: часть CDN (192.178 и часть 142.251) Запрет
+# не открывает. Когда такие IP попадают в link-tun — уходят в proxy.
 ZAPRET_DIRECT = (
 	"youtube.com",
 	"youtu.be",
 	"googlevideo.com",
-	"ytimg.com",
-	"ggpht.com",
 	"google.com",
 	"googleapis.com",
 	"gstatic.com",
@@ -112,11 +112,17 @@ HAPP_HANDOFF = VPN_DIR / "vpn_happ_handoff.txt"
 ZAPRET_BYPASS = (
 	"142.250.0.0/15",
 	"172.217.0.0/16",
+	"172.253.0.0/16",
 	"216.58.0.0/16",
 	"74.125.0.0/16",
 	"77.37.252.0/24",
 	"173.194.0.0/16",
 	"162.159.128.0/17",
+)
+# Диапазоны Google CDN, которые Запрет у провайдера не открывает (чёрные thumbs).
+# Не в BYPASS — попадают в link-tun и ниже уходят в proxy раньше domain-direct.
+ZAPRET_PROXY_FORCE = (
+	"192.178.0.0/15",
 )
 ZAPRET_MODE_FILE = VPN_DIR / "vpn_link_zapret_mode.txt"
 _zapret_route_mode: bool | None = None
@@ -351,6 +357,13 @@ def build_runtime_config(
 		},
 	]
 	if zapret_running():
+		# Сломанные CDN раньше domain→direct, иначе SNI ytimg снова уйдёт на провод.
+		if ZAPRET_PROXY_FORCE:
+			rules.append({
+				"type": "field",
+				"ip": list(ZAPRET_PROXY_FORCE),
+				"outboundTag": "proxy",
+			})
 		rules.append({
 			"type": "field",
 			"domain": [f"domain:{name}" for name in ZAPRET_DIRECT],
@@ -428,7 +441,9 @@ def build_runtime_config(
 			{"tag": "block", "protocol": "blackhole"},
 		],
 		"routing": {
-			"domainStrategy": "IPIfNonMatch",
+			# AsIs: IP-правила (ZAPRET_PROXY_FORCE) матчятся по порядку.
+			# IPIfNonMatch сначала гонит SNI в domain→direct и обходит IP→proxy.
+			"domainStrategy": "AsIs",
 			"rules": rules,
 		},
 	}

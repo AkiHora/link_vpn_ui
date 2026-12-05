@@ -215,7 +215,14 @@ VERSION_FILE = VPN_DIR / "VERSION_WIN"
 REPO_NAME = "link_vpn_ui"
 REPO_URL = "https://github.com/AkiHora/link_vpn_ui.git"
 VERSION_URL = f"https://raw.githubusercontent.com/AkiHora/{REPO_NAME}/master/VERSION_WIN"
-_versions = {"local": "", "remote": "", "busy": False, "ok": False}
+_versions = {
+	"local": "",
+	"remote": "",
+	"busy": False,
+	"ok": False,
+	"phase": "idle",  # idle | checking | done | error
+	"error": "",
+}
 
 
 def _author() -> bool:
@@ -253,13 +260,23 @@ def _local_version() -> str:
 		return "?"
 
 
-def _fetch_remote_version() -> str:
+def _fetch_remote_version() -> tuple[str, str]:
+	"""Версия с GitHub и текст ошибки (пустая, если ок)."""
 	req = urllib.request.Request(VERSION_URL, headers={"User-Agent": "LinkVPN"})
 	try:
 		with urllib.request.urlopen(req, timeout=8) as resp:
-			return _read_version(resp.read().decode("utf-8", "replace")) or "?"
-	except (urllib.error.URLError, TimeoutError, OSError):
-		return "?"
+			ver = _read_version(resp.read().decode("utf-8", "replace")) or ""
+			if not ver:
+				return "", "пустой VERSION_WIN"
+			return ver, ""
+	except TimeoutError:
+		return "", "таймаут GitHub"
+	except urllib.error.HTTPError as exc:
+		return "", f"GitHub HTTP {exc.code}"
+	except urllib.error.URLError as exc:
+		return "", f"нет сети: {exc.reason}"
+	except OSError as exc:
+		return "", str(exc)[:80]
 
 
 def _version_tuple(text: str) -> tuple[int, ...] | None:
@@ -282,18 +299,52 @@ def _remote_newer() -> bool:
 
 def _version_line() -> str:
 	local = _versions.get("local") or _local_version()
-	remote = _versions.get("remote") or "…"
+	phase = _versions.get("phase") or "idle"
+	if phase == "checking":
+		return f"лок {local} · гит …"
+	if phase == "error":
+		err = (_versions.get("error") or "ошибка")[:40]
+		return f"лок {local} · гит ошибка"
+	remote = _versions.get("remote") or "—"
 	return f"лок {local} · гит {remote}"
+
+
+def _version_hint() -> str:
+	phase = _versions.get("phase") or "idle"
+	if phase == "checking":
+		return "спрашиваю GitHub…"
+	if phase == "error":
+		return str(_versions.get("error") or "не удалось проверить")
+	if phase == "done":
+		if _remote_newer():
+			return "в гите новее — можно обновить"
+		local = _versions.get("local") or ""
+		remote = _versions.get("remote") or ""
+		if local and remote and local != remote:
+			return "локально новее гита — можно залить"
+		return "версии совпадают"
+	return ""
 
 
 def _refresh_versions() -> None:
 	if _versions["busy"]:
 		return
 	_versions["busy"] = True
+	_versions["phase"] = "checking"
+	_versions["error"] = ""
 	try:
 		_versions["local"] = _local_version()
-		_versions["remote"] = _fetch_remote_version()
-		_versions["ok"] = True
+		ver, err = _fetch_remote_version()
+		if err:
+			_versions["remote"] = ""
+			_versions["error"] = err
+			_versions["ok"] = False
+			_versions["phase"] = "error"
+		else:
+			_versions["remote"] = ver
+			_versions["error"] = ""
+			_versions["ok"] = True
+			_versions["phase"] = "done"
 	finally:
 		_versions["busy"] = False
 
@@ -710,12 +761,17 @@ class Face:
 						check.props("type=button")
 						check.on("click", self._check_versions)
 						with check:
-							ui.label("проверить")
+							self.check_label = ui.label("проверить")
 					role = ui.element("button").classes("role")
 					role.props("type=button")
 					role.on("click", self._role)
 					with role:
 						self.role_label = ui.label("залить" if _author() else "обновить")
+					rep = ui.element("button").classes("role")
+					rep.props("type=button")
+					rep.on("click", self._report)
+					with rep:
+						ui.label("отчёт")
 					self.role_hint = ui.label("").classes("miss")
 		_faces.append(self)
 		timer = ui.timer(0.4, self._tick)
@@ -797,6 +853,9 @@ class Face:
 	def _check_versions(self) -> None:
 		if _versions["busy"]:
 			return
+		_versions["phase"] = "checking"
+		_versions["error"] = ""
+		self._ver_shown = ""
 		threading.Thread(target=_refresh_versions, daemon=True).start()
 
 	def _role(self) -> None:
@@ -810,6 +869,22 @@ class Face:
 	def _role_work(self, author: bool) -> None:
 		try:
 			self._role_msg = _upload() if author else _update()
+		except Exception as exc:
+			self._role_msg = str(exc)[:140]
+		self._role_busy = False
+
+	def _report(self) -> None:
+		if self._role_busy:
+			return
+		self._role_busy = True
+		self._role_msg = "собираю отчёт"
+		threading.Thread(target=self._report_work, daemon=True).start()
+
+	def _report_work(self) -> None:
+		try:
+			import vpn_report
+
+			self._role_msg = vpn_report.send("")[:140]
 		except Exception as exc:
 			self._role_msg = str(exc)[:140]
 		self._role_busy = False
@@ -901,14 +976,32 @@ class Face:
 		else:
 			self.vpn.set_text("")
 			self._show_server("поиск", False, True)
-		if self._role_shown != self._role_msg:
-			self._role_shown = self._role_msg
-			self.role_hint.set_text(self._role_msg)
+		ver_hint = _version_hint()
+		phase_now = str(_versions.get("phase") or "idle")
+		if phase_now in ("checking", "error") or (phase_now == "done" and not self._role_msg):
+			hint = ver_hint
+		else:
+			hint = self._role_msg or ver_hint
+		if self._role_shown != hint:
+			self._role_shown = hint
+			self.role_hint.set_text(hint)
 		line = _version_line()
 		newer = _remote_newer()
-		if self._ver_shown != line or self._ver_new != newer:
+		phase = str(_versions.get("phase") or "idle")
+		check_caption = {
+			"checking": "жду…",
+			"done": "готово",
+			"error": "ошибка",
+		}.get(phase, "проверить")
+		if getattr(self, "_check_shown", None) != check_caption:
+			self._check_shown = check_caption
+			if hasattr(self, "check_label"):
+				self.check_label.set_text(check_caption)
+		ver_key = (line, newer, phase, str(_versions.get("error") or ""))
+		if self._ver_shown != line or self._ver_new != newer or getattr(self, "_ver_key", None) != ver_key:
 			self._ver_shown = line
 			self._ver_new = newer
+			self._ver_key = ver_key
 			self.face_ver.set_text(line)
 			self.ver_label.set_text(line)
 			if newer:
