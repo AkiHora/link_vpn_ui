@@ -222,6 +222,7 @@ _versions = {
 	"ok": False,
 	"phase": "idle",  # idle | checking | done | error
 	"error": "",
+	"ahead": 0,
 }
 _version_lock = threading.Lock()
 
@@ -261,23 +262,62 @@ def _local_version() -> str:
 		return "?"
 
 
+def _origin_version_ref() -> str:
+	code, text = _cmd(["git", "rev-parse", "--abbrev-ref", "origin/HEAD"])
+	if code == 0 and text.strip().startswith("origin/"):
+		return text.strip() + ":VERSION_WIN"
+	for name in ("origin/master", "origin/main"):
+		code, _ = _cmd(["git", "rev-parse", "--verify", name])
+		if code == 0:
+			return name + ":VERSION_WIN"
+	return "origin/master:VERSION_WIN"
+
+
 def _fetch_remote_version() -> tuple[str, str]:
-	"""Версия с GitHub и текст ошибки (пустая, если ок)."""
-	req = urllib.request.Request(VERSION_URL, headers={"User-Agent": "LinkVPN"})
+	"""Версия в origin (через git fetch) — без кеша raw.githubusercontent."""
+	code, text = _cmd(["git", "fetch", "--quiet", "origin"])
+	if code != 0:
+		# запасной путь: raw с anti-cache
+		req = urllib.request.Request(
+			VERSION_URL + f"?t={int(time.time())}",
+			headers={"User-Agent": "LinkVPN", "Cache-Control": "no-cache"},
+		)
+		try:
+			with urllib.request.urlopen(req, timeout=8) as resp:
+				ver = _read_version(resp.read().decode("utf-8", "replace")) or ""
+				if not ver:
+					return "", "пустой VERSION_WIN"
+				return ver, ""
+		except TimeoutError:
+			return "", "таймаут GitHub"
+		except urllib.error.HTTPError as exc:
+			return "", f"GitHub HTTP {exc.code}"
+		except urllib.error.URLError as exc:
+			return "", f"нет сети: {exc.reason}"
+		except OSError as exc:
+			return "", str(exc)[:80]
+	code, text = _cmd(["git", "show", _origin_version_ref()])
+	if code != 0:
+		return "", _last(text) or "нет VERSION_WIN на origin"
+	ver = _read_version(text) or ""
+	if not ver:
+		return "", "пустой VERSION_WIN на origin"
+	return ver, ""
+
+
+def _commits_ahead() -> int:
+	ref = _origin_version_ref().split(":")[0]  # origin/master
+	code, text = _cmd(["git", "rev-list", "--left-right", "--count", f"{ref}...HEAD"])
+	if code != 0 or not text.strip():
+		return 0
+	parts = text.strip().split()
+	if len(parts) != 2:
+		return 0
 	try:
-		with urllib.request.urlopen(req, timeout=8) as resp:
-			ver = _read_version(resp.read().decode("utf-8", "replace")) or ""
-			if not ver:
-				return "", "пустой VERSION_WIN"
-			return ver, ""
-	except TimeoutError:
-		return "", "таймаут GitHub"
-	except urllib.error.HTTPError as exc:
-		return "", f"GitHub HTTP {exc.code}"
-	except urllib.error.URLError as exc:
-		return "", f"нет сети: {exc.reason}"
-	except OSError as exc:
-		return "", str(exc)[:80]
+		_behind, ahead = int(parts[0]), int(parts[1])
+	except ValueError:
+		return 0
+	return ahead
 
 
 def _version_tuple(text: str) -> tuple[int, ...] | None:
@@ -318,12 +358,14 @@ def _version_hint() -> str:
 		return str(_versions.get("error") or "не удалось проверить")
 	if phase == "done":
 		if _remote_newer():
-			return "в гите новее — можно обновить"
+			return "в гите новее — нажми обновить"
 		local = _versions.get("local") or ""
 		remote = _versions.get("remote") or ""
 		if local and remote and local != remote:
-			return "локально новее гита — можно залить"
-		return "версии совпадают"
+			return "локально новее — нажми залить (отправка в git)"
+		if int(_versions.get("ahead") or 0) > 0:
+			return "есть незапушенные коммиты — нажми залить"
+		return "уже совпадает с гитом"
 	return ""
 
 
@@ -341,11 +383,13 @@ def _refresh_versions() -> None:
 			_versions["error"] = err
 			_versions["ok"] = False
 			_versions["phase"] = "error"
+			_versions["ahead"] = 0
 		else:
 			_versions["remote"] = ver
 			_versions["error"] = ""
 			_versions["ok"] = True
 			_versions["phase"] = "done"
+			_versions["ahead"] = _commits_ahead()
 	finally:
 		_versions["busy"] = False
 		_version_lock.release()
@@ -367,34 +411,7 @@ def _bump_version() -> str:
 	return nxt
 
 
-def _upload() -> str:
-	if not _author():
-		return "это не ваша копия"
-	code, _ = _cmd(["git", "check-ignore", "-q", "vpn_secrets.local.txt"])
-	if code != 0:
-		return "заливка остановлена: подписки не скрыты"
-	# Сначала смотрим, есть ли что коммитить — иначе каждый клик зря +1 к версии.
-	code, text = _cmd(["git", "add", "-A"])
-	if code != 0:
-		return _last(text)
-	code, text = _cmd(["git", "status", "--porcelain"])
-	if code != 0:
-		return _last(text)
-	if not text.strip():
-		_refresh_versions()
-		return "нечего заливать"
-	_bump_version()
-	code, text = _cmd(["git", "add", "-A"])
-	if code != 0:
-		return _last(text)
-	code, text = _cmd([
-		"git",
-		"-c", "user.name=Даниил",
-		"-c", "user.email=55024563+AkiHora@users.noreply.github.com",
-		"commit", "-m", "обновление LinkVPN",
-	])
-	if code != 0:
-		return _last(text)
+def _ensure_origin() -> str:
 	code, text = _cmd(["git", "remote"])
 	if code != 0:
 		return _last(text)
@@ -402,11 +419,56 @@ def _upload() -> str:
 		code, text = _cmd(["git", "remote", "add", "origin", REPO_URL])
 		if code != 0:
 			return _last(text)
+	return ""
+
+
+def _push_origin() -> str:
+	err = _ensure_origin()
+	if err:
+		return err
 	code, text = _cmd(["git", "push", "-u", "origin", "HEAD"])
 	if code != 0:
 		return _last(text)
+	return ""
+
+
+def _upload() -> str:
+	if not _author():
+		return "это не ваша копия"
+	code, _ = _cmd(["git", "check-ignore", "-q", "vpn_secrets.local.txt"])
+	if code != 0:
+		return "заливка остановлена: подписки не скрыты"
+	code, text = _cmd(["git", "add", "-A"])
+	if code != 0:
+		return _last(text)
+	code, text = _cmd(["git", "status", "--porcelain"])
+	if code != 0:
+		return _last(text)
+	dirty = bool(text.strip())
+	if dirty:
+		_bump_version()
+		code, text = _cmd(["git", "add", "-A"])
+		if code != 0:
+			return _last(text)
+		code, text = _cmd([
+			"git",
+			"-c", "user.name=Даниил",
+			"-c", "user.email=55024563+AkiHora@users.noreply.github.com",
+			"commit", "-m", "обновление LinkVPN",
+		])
+		if code != 0:
+			return _last(text)
+	else:
+		# Чистое дерево: возможно просто не запушили прошлые коммиты.
+		_cmd(["git", "fetch", "--quiet", "origin"])
+		if _commits_ahead() <= 0:
+			_refresh_versions()
+			return "уже в гите " + (_local_version() or "")
+	err = _push_origin()
+	if err:
+		return err
 	_refresh_versions()
-	return "залито " + (_versions.get("local") or "")
+	return "залито " + (_versions.get("local") or _local_version() or "")
 
 
 def _update() -> str:
