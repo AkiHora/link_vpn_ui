@@ -373,7 +373,7 @@ def _upload() -> str:
 	code, _ = _cmd(["git", "check-ignore", "-q", "vpn_secrets.local.txt"])
 	if code != 0:
 		return "заливка остановлена: подписки не скрыты"
-	_bump_version()
+	# Сначала смотрим, есть ли что коммитить — иначе каждый клик зря +1 к версии.
 	code, text = _cmd(["git", "add", "-A"])
 	if code != 0:
 		return _last(text)
@@ -381,7 +381,12 @@ def _upload() -> str:
 	if code != 0:
 		return _last(text)
 	if not text.strip():
+		_refresh_versions()
 		return "нечего заливать"
+	_bump_version()
+	code, text = _cmd(["git", "add", "-A"])
+	if code != 0:
+		return _last(text)
 	code, text = _cmd([
 		"git",
 		"-c", "user.name=Даниил",
