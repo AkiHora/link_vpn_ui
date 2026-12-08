@@ -13,11 +13,11 @@ import time
 from pathlib import Path
 
 import vpn_link
+import vpn_proxy_watchdog as w
 
 VPN_DIR = Path(__file__).resolve().parent
 LOG_FILE = VPN_DIR / "vpn_link_progress.txt"
 NOW_FILE = VPN_DIR / "vpn_link_progress_now.txt"
-GW = "192.168.0.1"
 NETS = (
 	("77.37.252.0", "255.255.255.0"),
 	("173.194.0.0", "255.255.0.0"),
@@ -54,8 +54,12 @@ def _elevate() -> bool:
 
 
 def run() -> int:
+	gw = w.physical_gateway()
+	if not gw:
+		say("Шлюз провода не найден. Маршруты не трогал.")
+		return 1
 	for net, mask in NETS:
-		proc = subprocess.run(["route", "add", net, "mask", mask, GW], capture_output=True)
+		proc = subprocess.run(["route", "add", net, "mask", mask, gw], capture_output=True)
 		text = ((proc.stdout or b"") + (proc.stderr or b"")).decode("oem", errors="replace").strip()
 		say(net + " -> роутер: " + (text or "ок"))
 	for name, target in (

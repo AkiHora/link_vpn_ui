@@ -23,6 +23,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import vpn_preflight
+
 VPN_DIR = Path(__file__).resolve().parent
 OUTBOX = VPN_DIR / "vpn_reports" / "outbox"
 WEBHOOK_FILE = VPN_DIR / "vpn_report_webhook.txt"
@@ -112,7 +114,17 @@ def pack(note: str = "") -> dict[str, Any]:
 		"zapret_mode": _tail(VPN_DIR / "vpn_link_zapret_mode.txt", 5),
 		"progress_tail": _redact(_tail(VPN_DIR / "vpn_link_progress.txt", 200)),
 		"progress_now": _redact(_tail(VPN_DIR / "vpn_link_progress_now.txt", 60)),
+		"preflight": _safe(lambda: vpn_preflight.check()),
+		"net": _safe(lambda: vpn_preflight.net_snapshot()),
+		"panel_log": _redact(_tail(VPN_DIR / "vpn_panel_engine.log", 40)),
 	}
+
+
+def _safe(fn: Any) -> Any:
+	try:
+		return fn()
+	except Exception as exc:
+		return {"error": str(exc)[:200]}
 
 
 def save_local(body: dict[str, Any]) -> Path:
@@ -142,7 +154,35 @@ def _summary(body: dict[str, Any]) -> str:
 		f"zapret={body.get('zapret_winws')}",
 		f"note={body.get('note') or '—'}",
 	]
-	return " | ".join(str(x) for x in bits)
+	lines = [" | ".join(str(x) for x in bits)]
+	pre = body.get("preflight")
+	if isinstance(pre, list):
+		bad = [f"[{i.get('level')}] {i.get('msg')}" for i in pre if isinstance(i, dict) and i.get("level") != "ok"]
+		lines.append("preflight: " + ("; ".join(bad) if bad else "ок"))
+	net = body.get("net") if isinstance(body.get("net"), dict) else {}
+	if net:
+		dns = "; ".join(
+			f"{d.get('if')}={','.join(_as_strs(d.get('dns')))}" for d in net.get("dns_servers") or [] if isinstance(d, dict)
+		)
+		routes = "; ".join(
+			f"{r.get('if')}→{r.get('hop')}/{r.get('metric')}" for r in net.get("default_routes") or [] if isinstance(r, dict)
+		)
+		resolve = "; ".join(f"{k}={v}" for k, v in (net.get("resolve") or {}).items())
+		proxy = net.get("user_proxy") or {}
+		lines.append(f"gw={net.get('physical_gateway')} git={net.get('git')}")
+		lines.append("dns: " + (dns or "—"))
+		lines.append("routes 0/0: " + (routes or "—"))
+		lines.append(
+			f"proxy: enable={proxy.get('ProxyEnable')} server={proxy.get('ProxyServer')} dead={net.get('user_proxy_dead')}"
+		)
+		lines.append("resolve: " + (resolve or "—"))
+	return "\n".join(lines)
+
+
+def _as_strs(value: Any) -> list[str]:
+	if isinstance(value, list):
+		return [str(x) for x in value]
+	return [str(value)] if value else []
 
 
 def _opener() -> urllib.request.OpenerDirector:
@@ -183,9 +223,10 @@ def _send_discord(webhook: str, body: dict[str, Any], timeout: float) -> None:
 def _send_ntfy(body: dict[str, Any], timeout: float) -> None:
 	title = f"LinkVPN {body.get('host')} {body.get('version')}"
 	# сообщение — краткое; полный JSON второй POST attachment-style через raw body limit
-	msg = _summary(body) + "\n\n" + json.dumps(body, ensure_ascii=False, indent=2)
-	if len(msg) > 3500:
-		msg = msg[:3500] + "\n… truncated"
+	# Сводка первой: хвост JSON может обрезаться, ключевые поля — нет.
+	msg = _summary(body) + "\n\n" + json.dumps(body, ensure_ascii=False)
+	if len(msg) > 3800:
+		msg = msg[:3800] + "\n… truncated (полный JSON — vpn_reports/outbox)"
 	_post(
 		NTFY_URL,
 		msg.encode("utf-8"),
@@ -233,6 +274,38 @@ def send(note: str = "", timeout: float = 15.0) -> str:
 		return f"сеть: {reason}; локально {local.name}"
 	except OSError as exc:
 		return f"сбой: {exc}; локально {local.name}"
+
+
+AUTO_STAMP = VPN_DIR / "vpn_reports" / "last_auto.txt"
+AUTO_GAP_S = 30 * 60
+
+
+def auto(reason: str) -> None:
+	"""Сам шлёт отчёт при сбое, не чаще раза в 30 мин. Ошибки глотает."""
+	try:
+		last = float(AUTO_STAMP.read_text(encoding="utf-8").strip())
+	except (OSError, ValueError):
+		last = 0.0
+	if time.time() - last < AUTO_GAP_S:
+		return
+	try:
+		msg = send("auto: " + reason)
+	except Exception:
+		return
+	# Неотправленный (сеть лежит) не считается: следующий сбой попробует снова.
+	if "локально" in msg:
+		return
+	try:
+		AUTO_STAMP.parent.mkdir(parents=True, exist_ok=True)
+		AUTO_STAMP.write_text(str(time.time()), encoding="utf-8")
+	except OSError:
+		pass
+
+
+def auto_bg(reason: str) -> None:
+	import threading
+
+	threading.Thread(target=auto, args=(reason,), daemon=True).start()
 
 
 if __name__ == "__main__":

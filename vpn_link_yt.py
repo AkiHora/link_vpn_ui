@@ -23,7 +23,6 @@ LOG_FILE = VPN_DIR / "vpn_link_progress.txt"
 NOW_FILE = VPN_DIR / "vpn_link_progress_now.txt"
 EXTRA = ("google.com", "googleapis.com", "gstatic.com", "googleusercontent.com")
 NODE = "79.176.44.17"
-GW = "192.168.0.1"
 CREATE_NO_WINDOW = 0x08000000
 DETACHED = 0x00000008
 NEW_GROUP = 0x00000200
@@ -124,7 +123,9 @@ def _restart(cfg: Path, old: int) -> int:
 		if _listeners(18080):
 			break
 		time.sleep(0.25)
-	subprocess.run(["route", "add", NODE, "mask", "255.255.255.255", GW], capture_output=True)
+	gw = w.physical_gateway()
+	if gw:
+		subprocess.run(["route", "add", NODE, "mask", "255.255.255.255", gw], capture_output=True)
 	ifindex = _ps("(Get-NetAdapter -Name 'link-tun' -ErrorAction SilentlyContinue).ifIndex")
 	if ifindex.isdigit():
 		subprocess.run(

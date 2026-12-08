@@ -21,8 +21,6 @@ VPN_DIR = Path(__file__).resolve().parent
 LOG_FILE = VPN_DIR / "vpn_link_progress.txt"
 NOW_FILE = VPN_DIR / "vpn_link_progress_now.txt"
 NODE = "79.176.44.17"
-GW = "192.168.0.1"
-
 
 def say(msg: str) -> None:
 	line = time.strftime("%H:%M:%S") + "  " + msg
@@ -70,7 +68,9 @@ def _stop_watchers() -> None:
 
 
 def _ensure_routes() -> int:
-	subprocess.run(["route", "add", NODE, "mask", "255.255.255.255", GW], capture_output=True)
+	gw = w.physical_gateway()
+	if gw:
+		subprocess.run(["route", "add", NODE, "mask", "255.255.255.255", gw], capture_output=True)
 	ifindex = _ps("(Get-NetAdapter -Name 'link-tun' -ErrorAction SilentlyContinue).ifIndex")
 	if not ifindex.isdigit():
 		return 0

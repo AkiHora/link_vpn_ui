@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LinkVPN — карта сомнительных мест</title>
+<style>
+	:root {
+		--bg: #0b0d12;
+		--panel: #11141b;
+		--line: #1f2430;
+		--text: #d6dbe4;
+		--dim: #8a93a3;
+		--faint: #5b6372;
+		--accent: #8fb4ff;
+		--ok: #7fcf9a;
+		--warn: #e3b866;
+		--bad: #ec8a80;
+		--mono: "Cascadia Mono", Consolas, monospace;
+	}
+	* { box-sizing: border-box; }
+	body {
+		margin: 0;
+		background: var(--bg);
+		color: var(--text);
+		font: 15px/1.6 "Segoe UI", system-ui, sans-serif;
+	}
+	main { max-width: 900px; margin: 0 auto; padding: 48px 24px 96px; }
+	h1 { font-size: 26px; font-weight: 600; margin: 0 0 6px; letter-spacing: 0.2px; }
+	.lead { color: var(--dim); margin: 0 0 32px; max-width: 680px; }
+	h2 {
+		font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.4px;
+		color: var(--faint); margin: 40px 0 12px;
+	}
+	.legend {
+		display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px;
+		background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px;
+		font-size: 13px; color: var(--dim);
+	}
+	.legend b { color: var(--text); font-weight: 600; }
+	.filters { display: flex; gap: 8px; margin: 28px 0 4px; flex-wrap: wrap; }
+	.filters button {
+		background: transparent; color: var(--dim); border: 1px solid var(--line);
+		border-radius: 999px; padding: 5px 14px; font: inherit; font-size: 13px; cursor: pointer;
+	}
+	.filters button.on { color: var(--text); border-color: var(--accent); }
+	details {
+		background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+		margin: 10px 0; overflow: hidden;
+	}
+	details[open] { border-color: #2c3445; }
+	summary {
+		list-style: none; cursor: pointer; padding: 14px 18px;
+		display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; align-items: center;
+	}
+	summary::-webkit-details-marker { display: none; }
+	.title { font-weight: 600; }
+	.title::before {
+		content: "›"; display: inline-block; width: 16px; color: var(--faint);
+		transition: transform .15s;
+	}
+	details[open] .title::before { transform: rotate(90deg); }
+	.sub { grid-column: 1 / -1; color: var(--dim); font-size: 13px; padding-left: 16px; }
+	.tags { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+	.tag {
+		font-size: 11.5px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line);
+		color: var(--dim); white-space: nowrap;
+	}
+	.tag.done { color: var(--ok); border-color: #2a4a36; }
+	.tag.open { color: var(--accent); border-color: #2a3a5c; }
+	.r0 { color: var(--ok); }
+	.r1 { color: var(--warn); }
+	.r2 { color: var(--bad); }
+	.body { padding: 4px 18px 18px 34px; border-top: 1px solid var(--line); }
+	.body h3 {
+		font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px;
+		color: var(--faint); margin: 18px 0 4px;
+	}
+	.body p, .body ul { margin: 0; color: var(--text); }
+	.body ul { padding-left: 18px; }
+	.body li { margin: 2px 0; }
+	code { font-family: var(--mono); font-size: 13px; color: #c9d4ea; background: #171b24; padding: 1px 5px; border-radius: 4px; }
+	.risk {
+		display: grid; grid-template-columns: 140px 1fr; gap: 4px 12px; margin-top: 4px;
+		font-size: 14px;
+	}
+	.risk span:nth-child(odd) { color: var(--dim); }
+	footer { margin-top: 48px; color: var(--faint); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<main>
+	<h1>LinkVPN — карта сомнительных мест</h1>
+	<p class="lead">
+		Всё, что в проекте сделано хрупко, костылём или с расчётом только на твой ПК.
+		Нажми на пункт — внутри: что это, почему плохо, как проявляется, где в коде,
+		как чинить и чего стоит фикс. Версия кода: W0.1.4.10 + локальные правки от 6 декабря.
+	</p>
+
+	<div class="legend">
+		<div><b>Риск фикса</b> — шанс, что починка сломает уже работающее.</div>
+		<div><b class="r0">низкий</b> — максимум «перезапусти окно».</div>
+		<div><b class="r1">средний</b> — может отвалиться часть функций, откат простой.</div>
+		<div><b class="r2">высокий</b> — можно остаться без VPN на вечер, нужен час тестов.</div>
+	</div>
+
+	<div class="filters">
+		<button data-f="all" class="on">все</button>
+		<button data-f="open">открытые</button>
+		<button data-f="done">исправлено</button>
+	</div>
+
+	<h2>Сеть и туннель</h2>
+
+	<details data-s="done">
+		<summary>
+			<span class="title">DNS адаптера link-tun смотрел на домашний роутер</span>
+			<span class="tags"><span class="tag done">исправлено</span><span class="tag">сеть</span></span>
+			<span class="sub">Туннель «поднят», а GPT и YouTube висят на dns. Болезнь ноута.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Когда Link забирает маршрут по умолчанию в <code>link-tun</code>, Windows продолжает спрашивать имена у DNS из DHCP — обычно у роутера (<code>192.168.0.1</code>). Запрос к роутеру уходит в туннель или в никуда, в зависимости от машины.</p>
+			<h3>Как проявлялось</h3>
+			<p>Отчёт с LAPTOP-RL514A20: state=up, узел Вена, gpt=dns, yt=dns, cursor плавает. У тебя дома работало случайно.</p>
+			<h3>Что сделано</h3>
+			<ul>
+				<li>На <code>link-tun</code> ставятся публичные <code>1.1.1.1, 8.8.8.8</code>.</li>
+				<li>В xray UDP/TCP 53 с клиентских inbound уходит в <code>dns-out</code> и резолвится через узел.</li>
+				<li>После установки — ранняя проверка трёх имён в логе (<code>DNS check …</code>).</li>
+			</ul>
+			<h3>Где</h3>
+			<p><code>vpn_proxy_watchdog.py</code> — <code>TUN_DNS_SERVERS</code>, правило <code>dns-out</code>; <code>vpn_link_try.py</code> — <code>Set-DnsClientServerAddress</code>.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">низкий — откат одной константой</span><span>чужие ПК</span><span>обязательно, без этого они больны</span></div>
+		</div>
+	</details>
+
+	<details data-s="done">
+		<summary>
+			<span class="title">Хардкод шлюза 192.168.0.1 в helper-скриптах</span>
+			<span class="tags"><span class="tag done">исправлено</span><span class="tag">сеть</span></span>
+			<span class="sub">Маршруты «мимо туннеля» вели на твой роутер на любом ПК.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>В трёх скриптах был зашит адрес <code>GW = "192.168.0.1"</code>. На сети <code>192.168.1.x</code> или <code>10.x</code> команда <code>route add … 192.168.0.1</code> ведёт трафик в несуществующий шлюз.</p>
+			<h3>Что сделано</h3>
+			<p>Используется уже существующий <code>vpn_proxy_watchdog.physical_gateway()</code> (реальный шлюз провода, без happ/link-tun/WSL). Если шлюз не найден — маршруты не трогаются, в лог пишется причина.</p>
+			<h3>Где</h3>
+			<p><code>vpn_link_bypass.py</code>, <code>vpn_link_yt.py</code>, <code>vpn_link_switch.py</code>. Основной туннель (<code>vpn_link_try.py</code>) хардкода не имел.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">низкий — шлюз тот же</span><span>чужие ПК</span><span>байпас начинает работать</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Ручные списки для Zapret: домены и IP в коде</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r2">риск высокий</span></span>
+			<span class="sub">Превью YouTube, Discord, Google CDN — вечный пинг-понг.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Когда запущен Zapret (<code>winws.exe</code>), часть трафика Link отдаёт «на провод», чтобы его чинил Zapret. Какой именно — решают три списка: <code>ZAPRET_DIRECT</code> (домены мимо туннеля), <code>ZAPRET_BYPASS</code> (подсети мимо TUN маршрутом), <code>ZAPRET_PROXY_FORCE</code> (IP, которые наоборот обязаны идти в туннель).</p>
+			<h3>Почему плохо</h3>
+			<ul>
+				<li>Google и CDN меняют IP; список, который работает сегодня, через месяц ломает превью.</li>
+				<li>Правила пересекаются: домен говорит «direct», IP говорит «proxy» — побеждает порядок правил, а не смысл.</li>
+				<li>На чужом ПК другая версия Zapret и другие стратегии — что он реально чинит, неизвестно.</li>
+			</ul>
+			<h3>Как проявляется</h3>
+			<p>«Видео играет, превью серые», «Discord голос пропал», «у меня работает, у друга нет».</p>
+			<h3>Где</h3>
+			<p><code>vpn_proxy_watchdog.py</code> — <code>ZAPRET_*</code>, <code>build_runtime_config</code>, <code>sync_zapret_routes</code>.</p>
+			<h3>Как чинить</h3>
+			<p>Не расширять списки, а решить принцип: либо всё через туннель при живом Link (Zapret не нужен), либо Zapret только для явного набора сервисов, с пробой каждого в статусе. Требует отдельного решения и теста у тебя.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r2">высокий — легко сломать то, что отлажено</span><span>чужие ПК</span><span>высокий выигрыш при удаче</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Передача туннеля от Happ к Link и обратно</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r2">риск высокий</span></span>
+			<span class="sub">Link выключает чужой VPN и обещает поднять его при откате.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Перед тем как забрать маршрут по умолчанию, <code>vpn_link_try.py</code> «отпускает» Happ (<code>release_happ_tunnel</code>), а при неудаче пытается поднять его обратно через файл <code>vpn_happ_handoff.txt</code>.</p>
+			<h3>Почему плохо</h3>
+			<p>Управление чужой программой, которая обновляется без нас. Другая версия Happ, другое имя процесса или Happ вообще не стоит — ветки отката дают разные симптомы.</p>
+			<h3>Как проявляется</h3>
+			<p>«Happ не отпущен», «Happ не поднялся сам, открой его окно», двойной туннель.</p>
+			<h3>Как чинить</h3>
+			<p>Минимум: если Happ не найден — эти ветки вообще не трогать, писать одну понятную строку. Максимум: отказаться от передачи и требовать, чтобы Happ был выключен. Это продуктовое решение.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r2">высокий при переделке, низкий при «минимуме»</span><span>чужие ПК</span><span>меньше странных состояний</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Системный прокси Windows (WinINET) как механизм</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r2">риск высокий</span></span>
+			<span class="sub">Любой краш оставляет прокси на мёртвый порт. Есть «подметальщик», но это костыль.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Старый режим (<code>vpn_proxy_watchdog.py --set-proxy</code>, <code>vpn_link.py</code>) включает <code>ProxyEnable</code> на <code>127.0.0.1:18081</code>. Если процесс умер не штатно, ключ остаётся. Поэтому появился <code>clear_dead_link_proxy()</code>, который вызывается в панели, отчёте и при включении.</p>
+			<h3>Почему плохо</h3>
+			<p>Чинится последствие, а не причина. Всё, что читает системный прокси (браузеры вне TUN, pip, отчёт), ломается с <code>WinError 10061</code> до следующей «уборки».</p>
+			<h3>Сейчас</h3>
+			<p>Режим TUN (основной) прокси не включает. У тебя сейчас <code>ProxyEnable=0</code>, но значение <code>ProxyServer=127.0.0.1:18081</code> осталось.</p>
+			<h3>Как чинить</h3>
+			<p>Убрать proxy-режим из пользовательских сценариев, оставить только TUN; подметальщик оставить как страховку. Но сначала убедиться, что у тебя ничего (Cursor?) не живёт через этот режим.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r2">средний–высокий: если что-то на нём сидит — отвалится</span><span>чужие ПК</span><span>минус класс ошибок 10061</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Три лампочки — это не «интернет работает»</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">Зелёные GPT / YT / CUR, а превью или другой сайт лежит.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Индикаторы — это три curl-пробы главных страниц. Всё остальное (CDN картинок, Discord, игры, DNS сторонних сайтов) не проверяется.</p>
+			<h3>Как проявляется</h3>
+			<p>Пользователь видит «всё зелёное», но жалуется, — и тебе нужен скрин, чтобы понять, что именно.</p>
+			<h3>Как чинить</h3>
+			<p>Добавить тихие доп-пробы (например <code>i.ytimg.com</code>) в отчёт, не на лампочки. Лампочки оставить простыми.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">низкий</span><span>чужие ПК</span><span>отчёт объясняет «всё зелёное, но…»</span></div>
+		</div>
+	</details>
+
+	<h2>Обновление и раздача</h2>
+
+	<details data-s="done">
+		<summary>
+			<span class="title">Клиентское «Обновить» требовало Git</span>
+			<span class="tags"><span class="tag done">исправлено</span><span class="tag">обновление</span></span>
+			<span class="sub">На ноуте: «[WinError 2] Не удаётся найти указанный файл».</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Кнопка у клиента делала <code>git pull</code>. Git на обычных ПК не стоит, <code>subprocess</code> падал сырым WinError.</p>
+			<h3>Что сделано</h3>
+			<ul>
+				<li>Клиент качает <code>master.zip</code> с GitHub и накладывает поверх папки.</li>
+				<li>Не трогаются: подписки, токены, <code>LinkVPN.*</code>, настройки, кэши, логи.</li>
+				<li>Версия проверяется по HTTP, Git не нужен вообще.</li>
+				<li>У автора «Залить» по-прежнему через git.</li>
+			</ul>
+			<h3>Где</h3>
+			<p><code>vpn_panel.py</code> — <code>_update</code>, <code>_update_zip</code>, <code>_UPDATE_KEEP</code>, <code>_fetch_version_http</code>.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль — у автора путь не менялся</span><span>чужие ПК</span><span>обновление без установки чего-либо</span></div>
+		</div>
+	</details>
+
+	<details data-s="done">
+		<summary>
+			<span class="title">После обновления старый код оставался в памяти, отката не было</span>
+			<span class="tags"><span class="tag done">исправлено</span><span class="tag">обновление</span></span>
+			<span class="sub">«Обновлено», а баг тот же. И если новая версия кривая — назад никак.</span>
+		</summary>
+		<div class="body">
+			<h3>Что сделано</h3>
+			<ul>
+				<li>После успешной распаковки панель сама перезапускается: новый процесс ждёт, пока умрёт старый, и открывает окно. Туннель при этом не трогается.</li>
+				<li>Перед заменой каждый изменённый файл копируется в <code>vpn_update_backup/&lt;старая версия&gt;/</code>. Откат — скопировать обратно.</li>
+				<li>Если какие-то файлы заняты — перезапуска нет, пишется «N файлов занято».</li>
+			</ul>
+			<h3>Где</h3>
+			<p><code>vpn_panel.py</code> — <code>_relaunch_panel</code>, <code>UPDATE_BACKUP</code>.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль — только у клиента</span><span>чужие ПК</span><span class="r0">низкий: худшее — окно не вернулось, запусти ярлык</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">«Залить» = сразу всем, без стабильного канала</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">Твой эксперимент за 5 минут доезжает до друга, у которого всё работало.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Клиенты берут <code>master</code>. Каждый push — сразу релиз. Плюс zip не проверяется подписью: кто получит доступ к репо, исполнит код на всех ПК.</p>
+			<h3>Почему важно</h3>
+			<p>Это главный путь к «программа перестала работать нафиг» — не из-за фикса, а из-за того, что недотестированное попадает ко всем.</p>
+			<h3>Как чинить</h3>
+			<p>Клиенты обновляются только до ветки <code>stable</code> (или последнего тега). Ты льёшь в <code>master</code>, проверяешь у себя, потом одной кнопкой «выпустить» двигаешь <code>stable</code>.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль</span><span>чужие ПК</span><span>получают только проверенное</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Первое обновление старых клиентов (курица и яйцо)</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">Старая панель не умеет zip, значит новую она сама не скачает.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>У всех, кто сейчас на версии до zip-обновления, кнопка всё ещё зовёт git. Доставить новую логику этой же кнопкой нельзя.</p>
+			<h3>Как чинить</h3>
+			<p>Один раз руками: скопировать новый <code>vpn_panel.py</code> (или всю папку без <code>vpn_secrets.local.txt</code>) на каждый ПК. Дальше кнопка работает сама. Альтернатива — отдать ссылку на zip и попросить распаковать поверх.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль</span><span>чужие ПК</span><span>одна ручная операция</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Mac: «Обновить» всё ещё через git</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">Та же болезнь, что была на Windows.</span>
+		</summary>
+		<div class="body">
+			<h3>Где</h3>
+			<p><code>mac/vpn_panel_mac.py</code> — <code>_update</code> делает <code>git pull --ff-only</code>. На маке git часто есть (Xcode CLT), поэтому болит реже, но не всегда.</p>
+			<h3>Как чинить</h3>
+			<p>Перенести тот же zip-путь, версия из <code>mac/VERSION_MAC</code>.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль</span><span>мак</span><span class="r0">низкий</span></div>
+		</div>
+	</details>
+
+	<h2>Установка и запуск</h2>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Путь к Python зашит в задачу и ярлык</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">Обновил Python или переставил — ярлык молча ничего не делает.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<ul>
+				<li>Задачу <code>LinkVPN</code> регистрирует сам <code>vpn_link_try.py</code> на каждом ПК (UAC один раз) — это хорошо, XML из репо не используется.</li>
+				<li>Но в задачу записывается полный путь к <code>pythonw.exe</code>. Ярлык <code>LinkVPN.exe</code> читает путь из <code>LinkVPN.path</code>.</li>
+			</ul>
+			<h3>Почему плохо</h3>
+			<p><code>LinkVPN.exe</code> при отсутствии Python просто делает <code>return 1</code> — без окна, без сообщения. Задача с мёртвым путём запускается «успешно», а панель ждёт включения, которого не будет.</p>
+			<h3>Как чинить</h3>
+			<p>При старте панели сверять путь в задаче с текущим <code>sys.executable</code> и перерегистрировать; в <code>LinkVPN.exe</code> показывать MessageBox «не найден Python по пути …»; в панели — таймаут «включение не стартовало».</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">низкий</span><span>чужие ПК</span><span>минус «ярлык не работает»</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Нет установщика</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">Python, pip, зависимости, подписка — всё руками или по твоей подсказке.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>README: поставить Python, <code>pip install nicegui pillow</code>, запустить <code>pythonw vpn_panel.py</code>. Для обычного человека это три места, где можно ошибиться.</p>
+			<h3>Как чинить</h3>
+			<p><code>install_win.bat</code>: найти или поставить Python (winget), <code>pip install</code>, первый запуск панели (она сама создаст ярлыки). Подписку вставлять уже в окне.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль — тебе его запускать не надо</span><span>чужие ПК</span><span>установка в один клик</span></div>
+		</div>
+	</details>
+
+	<details data-s="done">
+		<summary>
+			<span class="title">Не было проверки «перед включением» (preflight)</span>
+			<span class="tags"><span class="tag done">исправлено</span><span class="tag">запуск</span></span>
+			<span class="sub">Вместо «нет подписки» — тишина или сырой WinError.</span>
+		</summary>
+		<div class="body">
+			<h3>Что сделано</h3>
+			<ul>
+				<li>Новый модуль <code>vpn_preflight.py</code>: xray и wintun на месте, есть ли подписка, есть ли задача LinkVPN, не висит ли мёртвый системный прокси, резолвятся ли имена без Link.</li>
+				<li>Кнопка питания не запускает туннель, если нет xray или подписки, — пишет причину на главном экране.</li>
+				<li>В шестерёнке строка «проверка: всё на месте» или первая проблема; обновляется раз в минуту.</li>
+				<li>Вручную: <code>python vpn_preflight.py</code>.</li>
+			</ul>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль — только проверки, сеть не трогает</span><span>чужие ПК</span><span>понятная причина вместо скрина</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Россыпь одноразовых скриптов</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">bypass, yt, switch, fix_direct, once — каждый сам просит права и знает свои IP.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Исследовательские скрипты, которые остались в корне и раздаются клиентам. В <code>vpn_link_yt.py</code> и <code>vpn_link_switch.py</code> зашит конкретный узел <code>NODE = "79.176.44.17"</code>.</p>
+			<h3>Почему плохо</h3>
+			<p>Путают при поддержке («какой из них запускать?»), дублируют логику основного туннеля и устаревают молча. Панель из них вызывает только <code>vpn_link_games.py</code>.</p>
+			<h3>Как чинить</h3>
+			<p>Перенести неиспользуемые в <code>research/</code> или удалить. Проверить, что ни один <code>.bat</code> их не зовёт.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">низкий — если ты их руками не запускаешь</span><span>чужие ПК</span><span>чище папка</span></div>
+		</div>
+	</details>
+
+	<h2>Диагностика</h2>
+
+	<details data-s="done">
+		<summary>
+			<span class="title">Отчёт был тощим и только по кнопке</span>
+			<span class="tags"><span class="tag done">исправлено</span><span class="tag">диагностика</span></span>
+			<span class="sub">Без DNS, шлюза и прокси — поэтому и приходилось просить скрины.</span>
+		</summary>
+		<div class="body">
+			<h3>Было</h3>
+			<p>Версия, статус, хвост лога. По нему нельзя было понять, что DNS адаптера — роутер.</p>
+			<h3>Стало</h3>
+			<ul>
+				<li>В отчёте: DNS каждого адаптера, все маршруты 0.0.0.0/0, реальный шлюз, системный прокси и жив ли его порт, резолв четырёх имён, есть ли git, путь Python, результат preflight, хвост лога панели.</li>
+				<li>Ключевое — в первых строках сообщения ntfy, чтобы не терялось при обрезке.</li>
+				<li><b>Автоотчёт</b>: если при включении не резолвятся имена, или туннель исчерпал узлы, или проверка упала — отчёт уходит сам. Не чаще раза в 30 минут; неотправленный не считается.</li>
+			</ul>
+			<h3>Где</h3>
+			<p><code>vpn_report.py</code> — <code>pack</code>, <code>_summary</code>, <code>auto</code>; вызовы в <code>vpn_link_try.py</code>.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль</span><span>чужие ПК</span><span>ты узнаёшь о сбое раньше, чем тебе напишут</span></div>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Отчёты идут в публичную тему ntfy</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">Кто знает имя темы — читает имена ПК, IP и узлы.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Тема <code>linkvpn-akihora-r7f3k2</code> на ntfy.sh без пароля. Ссылки подписок вырезаются, но имя компьютера, DNS, адреса и названия узлов видны.</p>
+			<h3>Как чинить</h3>
+			<p>Зарезервировать тему на ntfy (аккаунт) с токеном только на запись внутри приложения, или свой webhook. Тему можно сменить в любой момент — это одна константа.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль</span><span>чужие ПК</span><span>приватность</span></div>
+		</div>
+	</details>
+
+	<details data-s="done">
+		<summary>
+			<span class="title">«Уже совпадает с гитом» при незалитых правках</span>
+			<span class="tags"><span class="tag done">исправлено</span><span class="tag">интерфейс</span></span>
+			<span class="sub">Номер версии совпадал, а код — нет.</span>
+		</summary>
+		<div class="body">
+			<h3>Что сделано</h3>
+			<p>Подсказка учитывает незакоммиченные файлы: «есть незалитые правки — нажми залить». «Залить» поднимает версию только если есть что заливать.</p>
+			<h3>Где</h3>
+			<p><code>vpn_panel.py</code> — <code>_version_hint</code>, <code>_working_tree_dirty</code>, <code>_upload</code>.</p>
+		</div>
+	</details>
+
+	<details data-s="open">
+		<summary>
+			<span class="title">Фиксированный порт окна 8791</span>
+			<span class="tags"><span class="tag open">открыто</span><span class="tag r0">риск низкий</span></span>
+			<span class="sub">Если порт кем-то занят, окно не откроется.</span>
+		</summary>
+		<div class="body">
+			<h3>Что это</h3>
+			<p>Панель — локальный веб-сервер NiceGUI на <code>127.0.0.1:8791</code> в нативном окне. Редкий случай, но без сообщения.</p>
+			<h3>Как чинить</h3>
+			<p>Добавить в preflight проверку порта; при занятости брать следующий свободный.</p>
+			<h3>Цена</h3>
+			<div class="risk"><span>твой ПК</span><span class="r0">ноль</span><span>чужие ПК</span><span>редкий случай закрыт</span></div>
+		</div>
+	</details>
+
+	<footer>
+		Составлено по коду репозитория link_vpn_ui, 6 декабря 2026. Пункты «исправлено» включают локальные правки, которые ещё нужно залить.
+	</footer>
+</main>
+<script>
+	const buttons = document.querySelectorAll(".filters button");
+	buttons.forEach((b) => b.addEventListener("click", () => {
+		buttons.forEach((x) => x.classList.toggle("on", x === b));
+		const f = b.dataset.f;
+		document.querySelectorAll("details").forEach((d) => {
+			d.style.display = f === "all" || d.dataset.s === f ? "" : "none";
+		});
+		document.querySelectorAll("h2").forEach((h) => {
+			let n = h.nextElementSibling, any = false;
+			while (n && n.tagName === "DETAILS") { if (n.style.display !== "none") any = true; n = n.nextElementSibling; }
+			h.style.display = any ? "" : "none";
+		});
+	}));
+</script>
+</body>
+</html>

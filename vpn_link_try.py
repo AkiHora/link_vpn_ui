@@ -36,6 +36,7 @@ ifindex = 0
 session: w.XraySession | None = None
 result_text = ""
 restore_note = ""
+dns_failed: list[str] = []
 
 
 def say(msg: str) -> None:
@@ -253,6 +254,9 @@ def cleanup() -> None:
 			creationflags=subprocess.CREATE_NO_WINDOW,
 		)
 		say("маршрут до узла снят: " + (_out(proc) or "ок"))
+	note_ts = w.sync_tailscale_routes(False)
+	if note_ts:
+		say(note_ts)
 	if session is not None:
 		session.stop()
 	w.clear_dead_link_proxy()
@@ -416,6 +420,10 @@ def run() -> None:
 				say(note)
 			else:
 				say("Happ и так был выключен. Если проверка не пройдёт — включу его сам.")
+		# До default→link-tun: иначе DERP Tailscale уедет в узел и удалёнка отвалится.
+		note_ts = w.sync_tailscale_routes(True)
+		if note_ts:
+			say(note_ts)
 		subprocess.run(
 			["route", "delete", "0.0.0.0", "mask", "0.0.0.0", "0.0.0.0", "if", str(ifindex)],
 			capture_output=True,
@@ -441,11 +449,7 @@ def run() -> None:
 			creationflags=subprocess.CREATE_NO_WINDOW,
 		)
 		say("DNS link-tun = " + dns_list + " через туннель (" + (_out(dns) or "записан") + ")")
-		subprocess.run(
-			["ipconfig", "/flushdns"],
-			capture_output=True,
-			creationflags=subprocess.CREATE_NO_WINDOW,
-		)
+		# flushdns не зовём: на чужих ПК сбивает Tailscale/резолв в момент перехвата маршрута.
 		# Ранний сигнал, если резолв всё ещё мёртв (не ждать минут проб).
 		import socket as _socket
 
@@ -456,6 +460,11 @@ def run() -> None:
 				say(f"DNS check {name} → {ips}")
 			except OSError as exc:
 				say(f"DNS check {name} FAIL: {exc}")
+				dns_failed.append(name)
+		if dns_failed:
+			import vpn_report
+
+			vpn_report.auto_bg(f"dns fail на {node.name}: " + ",".join(dns_failed))
 		say("ЖДИ. Проверяю агент Cursor уже без SOCKS, через адаптер.")
 		again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
 		say("адаптер " + _fmt(again))
@@ -601,6 +610,16 @@ def main() -> int:
 		cleanup()
 	text = (result_text or "Проверка кончилась.") + (" " + restore_note if restore_note else "")
 	say(text)
+	if probe_failed or result_text.startswith("Сбой") or dns_failed:
+		reason = result_text[:120] or "сбой"
+		if dns_failed:
+			reason += " · dns fail: " + ",".join(sorted(set(dns_failed)))
+		try:
+			import vpn_report
+
+			vpn_report.auto(reason)
+		except Exception:
+			pass
 	return 0 if not probe_failed else 1
 
 

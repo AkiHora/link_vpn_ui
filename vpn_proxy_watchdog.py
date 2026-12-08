@@ -18,7 +18,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -159,7 +161,7 @@ def physical_gateway() -> str:
 			"-Command",
 			"[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
 			"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
-			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL' } | "
+			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL|Radmin|Tailscale' } | "
 			"Sort-Object RouteMetric | Select-Object -First 1; "
 			"if ($r) { $r.NextHop }",
 		],
@@ -170,6 +172,83 @@ def physical_gateway() -> str:
 	if text.count(".") == 3 and text != "0.0.0.0":
 		return text
 	return ""
+
+
+def _public_v4(ip: str) -> bool:
+	return bool(ip) and ip.count(".") == 3 and not ip.startswith(
+		("127.", "10.", "192.168.", "169.254.", "100.")
+	)
+
+
+def tailscale_direct_ips() -> list[str]:
+	"""Активные DERP + controlplane. Весь derp-map (~100 IP) не берём — route add минутами вешает старт."""
+	ips: set[str] = set()
+	relays: set[str] = set()
+	ts = "tailscale"
+	try:
+		proc = subprocess.run(
+			[ts, "status", "--json"],
+			capture_output=True,
+			timeout=8,
+			creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+		)
+		if proc.returncode == 0 and proc.stdout:
+			data = json.loads(proc.stdout.decode("utf-8", "replace"))
+			self = data.get("Self") if isinstance(data.get("Self"), dict) else {}
+			relay = str(self.get("Relay") or "").strip().lower()
+			if relay:
+				relays.add(relay)
+			for peer in (data.get("Peer") or {}).values():
+				if not isinstance(peer, dict):
+					continue
+				r = str(peer.get("Relay") or "").strip().lower()
+				if r:
+					relays.add(r)
+				for key in ("CurAddr", "Active"):
+					raw = str(peer.get(key) or "")
+					m = re.match(r"(\d+\.\d+\.\d+\.\d+)", raw)
+					if m and _public_v4(m.group(1)):
+						ips.add(m.group(1))
+	except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+		pass
+	if relays:
+		try:
+			proc = subprocess.run(
+				[ts, "debug", "derp-map"],
+				capture_output=True,
+				timeout=8,
+				creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+			)
+			if proc.returncode == 0 and proc.stdout:
+				data = json.loads(proc.stdout.decode("utf-8", "replace"))
+				regions = data.get("Regions") if isinstance(data.get("Regions"), dict) else {}
+				for region in regions.values():
+					if not isinstance(region, dict):
+						continue
+					code = str(region.get("RegionCode") or "").strip().lower()
+					if code not in relays:
+						continue
+					for node in region.get("Nodes") or []:
+						if not isinstance(node, dict):
+							continue
+						ip = str(node.get("IPv4") or "")
+						if _public_v4(ip):
+							ips.add(ip)
+		except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+			pass
+	for host in (
+		"controlplane.tailscale.com",
+		"log.tailscale.io",
+		"login.tailscale.com",
+	):
+		try:
+			for info in socket.getaddrinfo(host, None, socket.AF_INET):
+				ip = info[4][0]
+				if _public_v4(ip):
+					ips.add(ip)
+		except OSError:
+			pass
+	return sorted(ips)
 
 
 def zapret_rules_are_direct() -> bool:
@@ -230,6 +309,57 @@ def sync_zapret_routes() -> str:
 	return "Запрета нет. YouTube и Discord идут через Link."
 
 
+_ts_routes_on: list[str] = []
+
+
+def _physical_ifindex() -> str:
+	proc = subprocess.run(
+		[
+			"powershell",
+			"-NoProfile",
+			"-Command",
+			"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
+			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL|Radmin|Tailscale' } | "
+			"Sort-Object RouteMetric | Select-Object -First 1; "
+			"if ($r) { $r.InterfaceIndex }",
+		],
+		capture_output=True,
+		creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+	)
+	text = (proc.stdout or b"").decode("utf-8", "replace").strip()
+	return text if text.isdigit() else ""
+
+
+def sync_tailscale_routes(enable: bool) -> str:
+	"""Host-маршруты DERP/controlplane мимо link-tun. Иначе Tailscale по DERP отваливается."""
+	global _ts_routes_on
+	flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+	if not enable:
+		for ip in list(_ts_routes_on):
+			subprocess.run(["route", "delete", ip], capture_output=True, creationflags=flags)
+		_ts_routes_on = []
+		return "маршруты Tailscale сняты"
+	hop = physical_gateway()
+	ifindex = _physical_ifindex()
+	if not hop:
+		return "шлюз для Tailscale не найден"
+	ips = tailscale_direct_ips()
+	if not ips:
+		return "IP Tailscale не собрал"
+	# Снимаем прошлые, ставим заново на физический ifIndex.
+	for ip in list(_ts_routes_on):
+		subprocess.run(["route", "delete", ip], capture_output=True, creationflags=flags)
+	_ts_routes_on = []
+	for ip in ips:
+		cmd = ["route", "add", ip, "mask", "255.255.255.255", hop]
+		if ifindex:
+			cmd.extend(["if", ifindex])
+		subprocess.run(["route", "delete", ip], capture_output=True, creationflags=flags)
+		subprocess.run(cmd, capture_output=True, creationflags=flags)
+		_ts_routes_on.append(ip)
+	return f"Tailscale мимо туннеля: {len(_ts_routes_on)} IP через {hop} if={ifindex or '?'}"
+
+
 def physical_iface() -> str:
 	"""Имя физического адаптера, через который ходит uplink. Пусто, если не нашли."""
 	proc = subprocess.run(
@@ -239,7 +369,7 @@ def physical_iface() -> str:
 			"-Command",
 			"[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
 			"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
-			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL' } | "
+			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL|Radmin|Tailscale' } | "
 			"Sort-Object RouteMetric | Select-Object -First 1; "
 			"if ($r) { $r.InterfaceAlias }",
 		],
@@ -350,15 +480,9 @@ def build_runtime_config(
 	tun_route: bool = True,
 	direct_iface: str = "",
 ) -> dict[str, Any]:
+	# Сначала Tailscale/LAN/private — иначе DERP (публичные IP) уедет в узел
+	# и удалёнка по Tailscale отвалится при включённом Link.
 	rules: list[dict[str, Any]] = [
-		# Только DNS с клиентских inbound. Без inboundTag dns-out зациклится на :53.
-		{
-			"type": "field",
-			"inboundTag": ["tun-in", "socks-in", "http-in"],
-			"port": "53",
-			"network": "udp,tcp",
-			"outboundTag": "dns-out",
-		},
 		{"type": "field", "ip": ["geoip:private", "100.64.0.0/10"], "outboundTag": "direct"},
 		{
 			"type": "field",
@@ -371,6 +495,17 @@ def build_runtime_config(
 			"outboundTag": "direct",
 		},
 	]
+	ts_ips = tailscale_direct_ips()
+	if ts_ips:
+		rules.append({"type": "field", "ip": ts_ips, "outboundTag": "direct"})
+	# DNS после private/Tailscale. Без inboundTag dns-out зациклится на :53.
+	rules.append({
+		"type": "field",
+		"inboundTag": ["tun-in", "socks-in", "http-in"],
+		"port": "53",
+		"network": "udp,tcp",
+		"outboundTag": "dns-out",
+	})
 	if zapret_running():
 		# Сломанные CDN раньше domain→direct, иначе SNI ytimg снова уйдёт на провод.
 		if ZAPRET_PROXY_FORCE:
@@ -560,6 +695,41 @@ def notify_proxy_change() -> None:
 		pass
 
 
+def _free_listen_ports(ports: tuple[int, ...]) -> None:
+	"""Убить процесс, который слушает наши локальные порты (обычно зомби-xray)."""
+	flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+	try:
+		proc = subprocess.run(
+			["netstat", "-ano", "-p", "tcp"],
+			capture_output=True,
+			creationflags=flags,
+		)
+	except OSError:
+		return
+	text = (proc.stdout or b"").decode("utf-8", "replace")
+	pids: set[int] = set()
+	for line in text.splitlines():
+		low = line.lower()
+		if "127.0.0.1" not in low:
+			continue
+		if "listen" not in low and "прослуш" not in low:
+			continue
+		if not any(f":{port}" in line for port in ports):
+			continue
+		parts = line.split()
+		if not parts:
+			continue
+		try:
+			pids.add(int(parts[-1]))
+		except ValueError:
+			pass
+	me = os.getpid()
+	for pid in pids:
+		if pid <= 0 or pid == me:
+			continue
+		subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=flags)
+
+
 class XraySession:
 	def __init__(
 		self,
@@ -603,6 +773,26 @@ class XraySession:
 		env = dict(os.environ)
 		env["XRAY_LOCATION_ASSET"] = str(self.xray.parent)
 		flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+		if os.name == "nt":
+			# Зомби-xray держит :18080/:18081 → новый процесс умирает сразу после TUN.
+			_free_listen_ports((self.socks, self.http))
+		if self.tun and os.name == "nt":
+			# Зависший link-tun после краша: имя занято → xray не поднимает TUN.
+			# Отключать нельзя (имя остаётся). Переименовываем, xray создаст новый.
+			subprocess.run(
+				[
+					"powershell", "-NoProfile", "-Command",
+					"$a = Get-NetAdapter -Name 'link-tun' -ErrorAction SilentlyContinue; "
+					"if ($a) { "
+					"  $n = 'link-tun-old-' + (Get-Random -Maximum 99999); "
+					"  Rename-NetAdapter -Name 'link-tun' -NewName $n -ErrorAction SilentlyContinue; "
+					"  Disable-NetAdapter -Name $n -Confirm:$false -ErrorAction SilentlyContinue "
+					"}",
+				],
+				capture_output=True,
+				creationflags=flags,
+			)
+			time.sleep(0.3)
 		self.proc = subprocess.Popen(
 			[str(self.xray), "run", "-c", path],
 			stdout=subprocess.DEVNULL,
@@ -612,7 +802,13 @@ class XraySession:
 		)
 		time.sleep(startup_wait)
 		if self.proc.poll() is not None:
-			raise RuntimeError("xray умер сразу после старта")
+			hint = ""
+			if error_log and error_log.is_file():
+				try:
+					hint = error_log.read_text(encoding="utf-8", errors="replace").strip()[-240:]
+				except OSError:
+					hint = ""
+			raise RuntimeError("xray умер сразу после старта" + (": " + hint if hint else ""))
 		self.node = node
 
 	def stop(self) -> None:

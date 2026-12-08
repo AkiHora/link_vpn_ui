@@ -3,6 +3,8 @@ vpn_report_token.txt
 vpn_report_url.txt
 vpn_report_webhook.txt
 vpn_reports/
+vpn_update_backup/
+_laptop_zapret_manager/
 LinkVPN.author
 LinkVPN.path
 LinkVPN.task.xml

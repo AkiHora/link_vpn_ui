@@ -5,18 +5,22 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 from nicegui import app, ui
 
 import vpn_close_guard
 import vpn_link
+import vpn_preflight
 import vpn_proxy_watchdog
 import vpn_win
 
@@ -215,6 +219,26 @@ VERSION_FILE = VPN_DIR / "VERSION_WIN"
 REPO_NAME = "link_vpn_ui"
 REPO_URL = "https://github.com/AkiHora/link_vpn_ui.git"
 VERSION_URL = f"https://raw.githubusercontent.com/AkiHora/{REPO_NAME}/master/VERSION_WIN"
+ARCHIVE_URL = f"https://github.com/AkiHora/{REPO_NAME}/archive/refs/heads/master.zip"
+UPDATE_BACKUP = VPN_DIR / "vpn_update_backup"
+# Локальные файлы клиента — zip-обновление их не трогает.
+_UPDATE_KEEP = frozenset({
+	"vpn_secrets.local.txt",
+	"vpn_report_token.txt",
+	"vpn_report_url.txt",
+	"vpn_report_webhook.txt",
+	"LinkVPN.author",
+	"LinkVPN.path",
+	"LinkVPN.task.xml",
+	"LinkVPN.task.ps1",
+	"LinkVPN.lnk",
+	"vpn_panel_settings.json",
+	"vpn_proxy_proxy_backup.json",
+	"vpn_sub_cache.json",
+	"vpn_node_stats.json",
+	"vpn_link_memory.json",
+	"vpn_link_ledger.json",
+})
 _versions = {
 	"local": "",
 	"remote": "",
@@ -232,13 +256,50 @@ def _author() -> bool:
 	return AUTHOR_FILE.is_file()
 
 
+_git_exe: str | None = None
+
+
+def _resolve_git() -> str:
+	"""git из PATH или типичных путей Windows (у ноута часто нет в PATH панели)."""
+	global _git_exe
+	if _git_exe is not None:
+		return _git_exe
+	found = shutil.which("git")
+	if found:
+		_git_exe = found
+		return _git_exe
+	if os.name == "nt":
+		cands = [
+			Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "cmd" / "git.exe",
+			Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Git" / "cmd" / "git.exe",
+			Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Git" / "cmd" / "git.exe",
+		]
+		for path in cands:
+			if path.is_file():
+				_git_exe = str(path)
+				return _git_exe
+	_git_exe = ""
+	return _git_exe
+
+
 def _cmd(args: list[str]) -> tuple[int, str]:
-	proc = subprocess.run(
-		args,
-		cwd=str(VPN_DIR),
-		capture_output=True,
-		creationflags=CREATE_NO_WINDOW,
-	)
+	run = list(args)
+	if run and run[0] == "git":
+		git = _resolve_git()
+		if not git:
+			return 127, "нет Git — поставь git-scm.com и перезапусти"
+		run[0] = git
+	try:
+		proc = subprocess.run(
+			run,
+			cwd=str(VPN_DIR),
+			capture_output=True,
+			creationflags=CREATE_NO_WINDOW,
+		)
+	except FileNotFoundError:
+		return 127, f"нет команды: {run[0]}"
+	except OSError as exc:
+		return 127, str(exc)[:140]
 	text = ((proc.stdout or b"") + (proc.stderr or b"")).decode("utf-8", "replace").strip()
 	return proc.returncode, text
 
@@ -274,36 +335,140 @@ def _origin_version_ref() -> str:
 	return "origin/master:VERSION_WIN"
 
 
+def _fetch_version_http() -> tuple[str, str]:
+	"""VERSION_WIN с raw.githubusercontent (для клиентов без Git)."""
+	req = urllib.request.Request(
+		VERSION_URL + f"?t={int(time.time())}",
+		headers={"User-Agent": "LinkVPN", "Cache-Control": "no-cache"},
+	)
+	try:
+		with urllib.request.urlopen(req, timeout=8) as resp:
+			ver = _read_version(resp.read().decode("utf-8", "replace")) or ""
+			if not ver:
+				return "", "пустой VERSION_WIN"
+			return ver, ""
+	except TimeoutError:
+		return "", "таймаут GitHub"
+	except urllib.error.HTTPError as exc:
+		return "", f"GitHub HTTP {exc.code}"
+	except urllib.error.URLError as exc:
+		return "", f"нет сети: {exc.reason}"
+	except OSError as exc:
+		return "", str(exc)[:80]
+
+
 def _fetch_remote_version() -> tuple[str, str]:
-	"""Версия в origin (через git fetch) — без кеша raw.githubusercontent."""
-	code, text = _cmd(["git", "fetch", "--quiet", "origin"])
-	if code != 0:
-		# запасной путь: raw с anti-cache
-		req = urllib.request.Request(
-			VERSION_URL + f"?t={int(time.time())}",
-			headers={"User-Agent": "LinkVPN", "Cache-Control": "no-cache"},
-		)
+	"""Автор: git fetch. Клиент: HTTP — Git не нужен."""
+	if _author() and _resolve_git():
+		code, text = _cmd(["git", "fetch", "--quiet", "origin"])
+		if code == 0:
+			code, text = _cmd(["git", "show", _origin_version_ref()])
+			if code != 0:
+				return "", _last(text) or "нет VERSION_WIN на origin"
+			ver = _read_version(text) or ""
+			if not ver:
+				return "", "пустой VERSION_WIN на origin"
+			return ver, ""
+	return _fetch_version_http()
+
+
+def _skip_update_path(rel: Path) -> bool:
+	parts = rel.parts
+	if "__pycache__" in parts or ".git" in parts or "vpn_update_backup" in parts:
+		return True
+	if rel.name in _UPDATE_KEEP:
+		return True
+	if rel.name.endswith((".pid", ".log", ".err", ".flag", ".stop")):
+		return True
+	return False
+
+
+def _update_zip() -> str:
+	"""Скачать master.zip с GitHub и наложить поверх папки (секреты не трогаем)."""
+	req = urllib.request.Request(ARCHIVE_URL, headers={"User-Agent": "LinkVPN"})
+	try:
+		with urllib.request.urlopen(req, timeout=120) as resp:
+			blob = resp.read()
+	except TimeoutError:
+		return "таймаут загрузки"
+	except urllib.error.HTTPError as exc:
+		return f"GitHub HTTP {exc.code}"
+	except urllib.error.URLError as exc:
+		return f"нет сети: {exc.reason}"
+	except OSError as exc:
+		return str(exc)[:80]
+	if len(blob) < 1000:
+		return "пустой архив с GitHub"
+	locked = 0
+	copied = 0
+	with tempfile.TemporaryDirectory(prefix="linkvpn_upd_") as tmp:
+		zpath = Path(tmp) / "repo.zip"
+		zpath.write_bytes(blob)
 		try:
-			with urllib.request.urlopen(req, timeout=8) as resp:
-				ver = _read_version(resp.read().decode("utf-8", "replace")) or ""
-				if not ver:
-					return "", "пустой VERSION_WIN"
-				return ver, ""
-		except TimeoutError:
-			return "", "таймаут GitHub"
-		except urllib.error.HTTPError as exc:
-			return "", f"GitHub HTTP {exc.code}"
-		except urllib.error.URLError as exc:
-			return "", f"нет сети: {exc.reason}"
-		except OSError as exc:
-			return "", str(exc)[:80]
-	code, text = _cmd(["git", "show", _origin_version_ref()])
-	if code != 0:
-		return "", _last(text) or "нет VERSION_WIN на origin"
-	ver = _read_version(text) or ""
-	if not ver:
-		return "", "пустой VERSION_WIN на origin"
-	return ver, ""
+			with zipfile.ZipFile(zpath, "r") as zf:
+				zf.extractall(tmp)
+		except zipfile.BadZipFile:
+			return "битый архив с GitHub"
+		roots = [
+			p for p in Path(tmp).iterdir()
+			if p.is_dir() and p.name.startswith(REPO_NAME)
+		]
+		if not roots:
+			return "в архиве нет папки репо"
+		src = roots[0]
+		# Откат вручную: старые файлы лежат тут, если новая версия не взлетит.
+		backup = UPDATE_BACKUP / (_local_version() or "old")
+		for path in src.rglob("*"):
+			if not path.is_file():
+				continue
+			rel = path.relative_to(src)
+			if _skip_update_path(rel):
+				continue
+			dest = VPN_DIR / rel
+			try:
+				if dest.is_file():
+					if dest.read_bytes() == path.read_bytes():
+						continue
+					(backup / rel).parent.mkdir(parents=True, exist_ok=True)
+					shutil.copy2(dest, backup / rel)
+				dest.parent.mkdir(parents=True, exist_ok=True)
+				shutil.copy2(path, dest)
+				copied += 1
+			except OSError:
+				locked += 1
+	if copied == 0:
+		return "не удалось записать файлы" if locked else "файлы и так свежие"
+	_refresh_versions()
+	ver = _versions.get("local") or _local_version() or ""
+	if locked:
+		return f"обновлено {ver}, но {locked} файлов занято — перезапусти Link"
+	_relaunch_panel()
+	return "обновлено " + ver + " — перезапускаю окно"
+
+
+def _relaunch_panel() -> None:
+	"""Новый процесс панели ждёт смерти этого и стартует; туннель не трогаем."""
+	exe = Path(sys.executable)
+	if exe.name.lower() == "python.exe" and exe.with_name("pythonw.exe").is_file():
+		exe = exe.with_name("pythonw.exe")
+	waiter = (
+		"import ctypes,subprocess,sys,time\n"
+		"pid=int(sys.argv[1])\n"
+		"k=ctypes.windll.kernel32\n"
+		"for _ in range(100):\n"
+		"    h=k.OpenProcess(0x100000,False,pid)\n"
+		"    if not h: break\n"
+		"    r=k.WaitForSingleObject(h,100); k.CloseHandle(h)\n"
+		"    if r==0: break\n"
+		"time.sleep(0.8)\n"
+		"subprocess.Popen([sys.executable,sys.argv[2]],cwd=sys.argv[3])\n"
+	)
+	subprocess.Popen(
+		[str(exe), "-c", waiter, str(os.getpid()), str(VPN_DIR / "vpn_panel.py"), str(VPN_DIR)],
+		cwd=str(VPN_DIR),
+		creationflags=CREATE_NO_WINDOW | 0x00000008,  # DETACHED_PROCESS
+	)
+	threading.Timer(2.5, lambda: os._exit(0)).start()
 
 
 def _commits_ahead() -> int:
@@ -364,7 +529,7 @@ def _version_hint() -> str:
 		return str(_versions.get("error") or "не удалось проверить")
 	if phase == "done":
 		if _remote_newer():
-			return "в гите новее — нажми обновить"
+			return "есть обновление — нажми обновить"
 		local = _versions.get("local") or ""
 		remote = _versions.get("remote") or ""
 		if local and remote and local != remote:
@@ -400,6 +565,13 @@ def _refresh_versions() -> None:
 			_versions["phase"] = "done"
 			_versions["ahead"] = _commits_ahead()
 			_versions["dirty"] = _working_tree_dirty()
+	except Exception as exc:
+		_versions["remote"] = ""
+		_versions["error"] = str(exc)[:80]
+		_versions["ok"] = False
+		_versions["phase"] = "error"
+		_versions["ahead"] = 0
+		_versions["dirty"] = False
 	finally:
 		_versions["busy"] = False
 		_version_lock.release()
@@ -482,16 +654,15 @@ def _upload() -> str:
 
 
 def _update() -> str:
-	code, text = _cmd(["git", "remote"])
-	if code != 0 or "origin" not in text.split():
-		return "обновлять пока неоткуда"
-	code, text = _cmd(["git", "pull", "--ff-only"])
-	if code != 0:
-		return _last(text)
-	_refresh_versions()
-	if "Already up to date" in text:
+	"""Клиент: zip с GitHub, без установки Git."""
+	before = _local_version()
+	remote, err = _fetch_version_http()
+	if err:
+		return err
+	if remote and before == remote:
+		_refresh_versions()
 		return "уже последняя версия"
-	return "обновлено " + (_versions.get("local") or "")
+	return _update_zip()
 
 _GEAR = (
 	'<svg viewBox="0 0 24 24" width="18" height="18">'
@@ -587,8 +758,19 @@ class Engine:
 		self._stopping = False
 		self._stop_gen = 0
 		self._starting = False
+		self.block_msg = ""
+		self.pre_summary = ""
 		vpn_proxy_watchdog.clear_dead_link_proxy()
 		threading.Thread(target=self._happ_loop, name="happ-watch", daemon=True).start()
+		threading.Thread(target=self._pre_loop, name="preflight", daemon=True).start()
+
+	def _pre_loop(self) -> None:
+		while True:
+			try:
+				self.pre_summary = vpn_preflight.summary(vpn_preflight.check())
+			except Exception as exc:
+				self.pre_summary = "проверка не удалась: " + str(exc)[:80]
+			time.sleep(60)
 
 	def _happ_loop(self) -> None:
 		while True:
@@ -608,6 +790,10 @@ class Engine:
 		self._stopping = False
 		if self.running():
 			_log("включение пропущено: уже запущено")
+			return
+		self.block_msg = vpn_preflight.quick_fatal()
+		if self.block_msg:
+			_log("включение отменено: " + self.block_msg)
 			return
 		vpn_proxy_watchdog.clear_dead_link_proxy()
 		self.streak_t0 = None
@@ -857,6 +1043,8 @@ class Face:
 					with rep:
 						self.report_label = ui.label("отчёт")
 					self.role_hint = ui.label("").classes("miss")
+					self.pre_hint = ui.label("").classes("miss")
+		self._pre_shown = ""
 		_faces.append(self)
 		timer = ui.timer(0.4, self._tick)
 		hour = ui.timer(3600, self._check_versions)
@@ -887,6 +1075,7 @@ class Face:
 		self.sub_hint.set_text(err)
 		if not err:
 			self.sub_input.value = ""
+			self.engine.block_msg = ""
 			self._fill_opts()
 
 	def _drop_sub(self, name: str) -> None:
@@ -1063,7 +1252,7 @@ class Face:
 		node = str(status.get("node") or "").strip() if on else ""
 		sub = self._vpn_name(node, str(status.get("sub") or "").strip()) if on else ""
 		if not on:
-			self.vpn.set_text("")
+			self.vpn.set_text(engine.block_msg)
 			self._show_server("—", False, True)
 		elif node or sub:
 			self.vpn.set_text(sub)
@@ -1084,6 +1273,11 @@ class Face:
 		if self._hint_shown != hint:
 			self._hint_shown = hint
 			self.role_hint.set_text(hint)
+
+		pre = engine.pre_summary
+		if self._pre_shown != pre:
+			self._pre_shown = pre
+			self.pre_hint.set_text(pre)
 
 		check_caption = "жду…" if phase == "checking" else "проверить"
 		if self._check_shown != check_caption:
