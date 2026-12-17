@@ -5,7 +5,7 @@ LinkVPN — интерфейс-проводник к подписке VPN.
 ## Windows
 
 ```powershell
-python -m pip install nicegui pillow
+python -m pip install nicegui pillow pywebview
 pythonw vpn_panel.py
 ```
 

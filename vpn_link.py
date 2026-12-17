@@ -1334,43 +1334,36 @@ def _hold(
 		use_tun = bool(getattr(args, "tun", False))
 		if use_tun and gpt_ok and not getattr(args, "_happ_handed", False):
 			note = w.release_happ_tunnel()
-			if note.startswith("не отпущен"):
-				_say(lines, events, note + ". Туннель Link рядом с Happ не держу")
-				stop.set()
-				break
 			if note:
 				_say(lines, events, note)
 			args._happ_handed = True
 			again = probe_target(_target_by_id("cursor"), args.target_timeout, None)
 			if not again.ok:
-				back = w.start_happ_service()
+				w.start_happ_service()
 				_say(
 					lines,
 					events,
 					"агент Cursor через туннель не открылся: "
 					+ again.klass
 					+ (f" {again.error}" if again.error else "")
-					+ ". "
-					+ (back or "Happ не включал: его туннель и так был выключен"),
+					+ ". Чужие VPN не трогал — выключи Happ/Karing сам, если мешают.",
 				)
 				stop.set()
 				break
 			_say(lines, events, "агент Cursor через туннель отвечает, системный прокси не включаю")
 		if args.set_proxy and not use_tun and gpt_ok and not proxy_enabled and not getattr(args, "_happ_handed", False):
 			note = w.release_happ_tunnel()
-			if note.startswith("не отпущен"):
-				_say(lines, events, note + ". Happ не трогаю")
-			elif note:
+			if note:
 				_say(lines, events, note)
-				args._happ_handed = True
-				scout.hopeless.discard("youtube")
-				scout.target_fails.pop("youtube", None)
-				again = probe_target(_target_by_id("gpt"), args.target_timeout, args.socks_port)
-				if not again.ok:
-					back = w.start_happ_service()
-					_say(lines, events, "без Happ ChatGPT не открылся. " + back)
-					stop.set()
-					break
+			args._happ_handed = True
+			scout.hopeless.discard("youtube")
+			scout.target_fails.pop("youtube", None)
+			again = probe_target(_target_by_id("gpt"), args.target_timeout, args.socks_port)
+			if not again.ok:
+				w.start_happ_service()
+				_say(lines, events, "ChatGPT не открылся. Чужие VPN не трогал.")
+				stop.set()
+				break
 		if args.set_proxy and not use_tun and gpt_ok and not proxy_enabled and not stop.is_set():
 			_set_proxy(args, True)
 			proxy_enabled = True

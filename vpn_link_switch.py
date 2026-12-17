@@ -95,26 +95,19 @@ def _probe(name: str, target: vpn_link.Target) -> vpn_link.ProbeResult:
 
 
 def _restore(why: str) -> None:
-	say(why + " Включаю Happ.")
-	try:
-		w.HAPP_HANDOFF.write_text("1", encoding="utf-8")
-	except OSError:
-		pass
-	note = w.start_happ_service()
-	say(note or "Happ не поднялся. Открой его окно и нажми питание.")
+	say(why + " Чужие VPN (Happ/Karing) не трогаю — включи сам, если нужно.")
+	w.start_happ_service()  # только чистит старый handoff-флаг
 
 
 def run() -> int:
-	say("ЖДИ. YouTube через Link уже отвечал. Снимаю маршрут Happ. xray не перезапускаю.")
+	say("ЖДИ. YouTube через Link уже отвечал. xray не перезапускаю. Чужие VPN не гашу.")
 	_stop_watchers()
 	if not _ps("(Get-NetAdapter -Name 'link-tun' -ErrorAction SilentlyContinue).Status"):
-		say("link-tun нет. Happ не трогаю.")
+		say("link-tun нет.")
 		return 2
 	note = w.release_happ_tunnel()
-	if note.startswith("не отпущен"):
-		say(note + " Маршрут не переключал.")
-		return 2
-	say(note or "Happ и так был выключен.")
+	if note:
+		say(note)
 	ifindex = _ensure_routes()
 	via = _via()
 	say(f"YouTube сейчас пойдёт через: {via or 'неизвестно'} (link-tun if={ifindex})")
@@ -127,7 +120,7 @@ def run() -> int:
 		if cursor.ok:
 			break
 		if cursor.klass in ("dns", "refused", "timeout") and attempt < 3:
-			say("ЖДИ. Это ещё прогрев после снятия Happ, не откат.")
+			say("ЖДИ. Это ещё прогрев маршрута, не откат.")
 			time.sleep(2)
 			continue
 		break
@@ -141,10 +134,10 @@ def run() -> int:
 	)
 	cdn = _probe("youtube_cdn", vpn_link.DIAGNOSTIC[0])
 	if yt.ok and discord.ok:
-		say("Готово. Cursor, YouTube и Discord идут через Link. Happ выключен. Чат может моргнуть и вернуться.")
+		say("Готово. Cursor, YouTube и Discord через Link. Чужие VPN не трогал.")
 		return 0
 	say(
-		"Cursor через Link жив. Happ не возвращаю, иначе снова заберёт YouTube. "
+		"Cursor через Link жив. "
 		f"YouTube={yt.klass}, Discord={discord.klass}, CDN={cdn.klass}."
 	)
 	return 0
@@ -156,7 +149,7 @@ def main() -> int:
 	except (AttributeError, OSError):
 		pass
 	if not _admin():
-		say("НУЖНО ТЕБЕ: одно окно прав. После него Happ снимется сам, второе окно не подтверждай.")
+		say("НУЖНО ТЕБЕ: одно окно прав.")
 		if not _elevate():
 			say("Права не даны. Сеть не менял.")
 			return 2

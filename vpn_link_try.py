@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Видимая проверка Link.
 
-Окно пишет каждый шаг. Happ не выключается, пока не нажата кнопка OK.
-Если агент Cursor после этого не отвечает через адаптер, Happ включается сам.
+Окно пишет каждый шаг. Чужие VPN (Happ/Karing) Link не гасит и не поднимает —
+только пишет, чтобы пользователь выключил их сам при конфликте.
 Системный HTTP-прокси не включается: он режет HTTP/2 Cursor.
 """
 
@@ -29,7 +29,6 @@ NOW_FILE = VPN_DIR / "vpn_link_progress_now.txt"
 XRAY_LOG = VPN_DIR / "vpn_xray_last.log"
 
 _cleaned = False
-happ_stopped = False
 probe_failed = False
 node_ip = ""
 ifindex = 0
@@ -177,16 +176,8 @@ def _routes() -> str:
 
 
 def _gateway() -> tuple[str, str]:
-	text = _ps(
-		"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
-		"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback' } | "
-		"Sort-Object RouteMetric | Select-Object -First 1; "
-		"if (-not $r) { '' } else { '{0}|{1}' -f $r.InterfaceAlias, $r.NextHop }"
-	)
-	if "|" not in text:
-		return "", ""
-	alias, hop = text.split("|", 1)
-	return alias.strip(), hop.strip()
+	alias, hop, _ = w.physical_route()
+	return alias, hop
 
 
 def _start_game_bypass() -> None:
@@ -260,19 +251,11 @@ def cleanup() -> None:
 	if session is not None:
 		session.stop()
 	w.clear_dead_link_proxy()
-	user_off = False
+	# Чужие VPN (Happ/Karing) не поднимаем — пользователь включает сам.
 	try:
-		user_off = "nohapp" in STOP_FILE.read_text(encoding="utf-8")
-	except OSError:
-		user_off = False
-	if happ_stopped and not user_off and not w.happ_tunnel_up():
-		say("Включаю Happ.")
-		try:
-			w.HAPP_HANDOFF.write_text("1", encoding="utf-8")
-		except OSError:
-			pass
-		restore_note = w.start_happ_service()
-		say(restore_note or "Happ не поднялся. Открой его окно и нажми питание.")
+		w.start_happ_service()  # только чистит старый handoff-флаг, сервис не трогает
+	except Exception:
+		pass
 	try:
 		if PID_FILE.is_file() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
 			PID_FILE.unlink()
@@ -285,12 +268,12 @@ def _pick_pool(
 	exclude_keys: set[str] | None = None,
 	force_refresh: bool = False,
 ) -> list[v.NodeLink]:
-	say("ЖДИ. Гружу подписку. Happ не трогаю.")
+	say("ЖДИ. Гружу подписку.")
 	nodes, errors, _from_cache = sel.load_nodes_cached(15.0, force=force_refresh, log_fn=say)
 	for err in errors:
 		say("подписка: " + err.split("http")[0][:180])
 	if not nodes:
-		say("Нод нет. Happ не трогал.")
+		say("Нод нет.")
 		return []
 
 	def _on_wave(batch: list[v.NodeLink], w_idx: int, w_total: int) -> None:
@@ -310,7 +293,7 @@ def _pick_pool(
 		xray_log=XRAY_LOG,
 	)
 	if not winners:
-		say("Ни один узел не открыл Cursor, ChatGPT и YouTube через SOCKS. Happ не трогал.")
+		say("Ни один узел не открыл Cursor, ChatGPT и YouTube через SOCKS.")
 		return []
 	return [item.node for item in winners]
 
@@ -330,10 +313,13 @@ def _pick_node(xray: Path) -> tuple[v.NodeLink, w.XraySession] | None:
 
 
 def run() -> None:
-	global happ_stopped, probe_failed, node_ip, ifindex, session, result_text
+	global probe_failed, node_ip, ifindex, session, result_text
 	say("ЖДИ. Смотрю текущую сеть. Пока ничего не переключаю.")
 	say("Happ-адаптер: " + ("поднят" if w.happ_tunnel_up() else "выключен"))
 	say("Запрет winws: " + ("запущен" if w.zapret_running() else "не запущен"))
+	warn = w.warn_foreign_vpns()
+	if warn:
+		say(warn)
 	say("маршруты по умолчанию:\n" + (_routes() or "пусто"))
 	if w.clear_dead_link_proxy():
 		say("выключил мёртвый локальный системный прокси Windows")
@@ -349,11 +335,11 @@ def run() -> None:
 	failed_keys: set[str] = set()
 	pool = _pick_pool(xray)
 	if not pool or session is None:
-		result_text = result_text or "Рабочий узел не найден. Happ не трогал."
+		result_text = result_text or "Рабочий узел не найден."
 		return
 	alias, hop = _gateway()
 	if not hop or hop == "0.0.0.0":
-		result_text = "Не вижу шлюз физического адаптера. Happ не трогаю, иначе uplink зациклится."
+		result_text = "Не вижу шлюз физического адаптера — иначе uplink зациклится."
 		say(result_text)
 		return
 	say(f"Шлюз мимо туннелей: {alias} {hop}")
@@ -385,9 +371,15 @@ def run() -> None:
 			creationflags=subprocess.CREATE_NO_WINDOW,
 		)
 		say("маршрут до узла " + node_ip + " через " + hop + ": " + (_out(proc) or "ок"))
+		# Собираем IP Tailscale параллельно со стартом xray и ожиданием link-tun (~2.5с экономии).
+		from concurrent.futures import ThreadPoolExecutor as _TPE
+
+		ts_pool = _TPE(max_workers=1)
+		ts_fut = ts_pool.submit(w.tailscale_direct_ips)
 		try:
 			session.start(node, 2.0, XRAY_LOG)
 		except Exception as exc:
+			ts_pool.shutdown(wait=False)
 			say("xray не стартовал: " + str(exc)[:240])
 			sel.record_failure(node)
 			failed_keys.add(sel.node_key(node))
@@ -401,27 +393,21 @@ def run() -> None:
 			time.sleep(0.4)
 		ifindex = idx
 		if not ifindex:
-			result_text = "Адаптер link-tun не появился. Happ не трогал."
+			ts_pool.shutdown(wait=False)
+			result_text = "Адаптер link-tun не появился."
 			say(result_text)
 			return
-		if not happ_stopped:
-			if _stopped():
-				result_text = "Остановлено до отключения Happ."
-				say(result_text)
-				return
-			say("ЖДИ. Отпускаю Happ. Связь может пропасть на несколько секунд.")
-			note = w.release_happ_tunnel()
-			if note.startswith("не отпущен"):
-				result_text = note + " Маршрут Link не включал."
-				say(result_text)
-				return
-			happ_stopped = True
-			if note:
-				say(note)
-			else:
-				say("Happ и так был выключен. Если проверка не пройдёт — включу его сам.")
+		warn = w.warn_foreign_vpns()
+		if warn:
+			say(warn)
+		try:
+			ts_ips = ts_fut.result(timeout=8)
+		except Exception:
+			ts_ips = None
+		finally:
+			ts_pool.shutdown(wait=False)
 		# До default→link-tun: иначе DERP Tailscale уедет в узел и удалёнка отвалится.
-		note_ts = w.sync_tailscale_routes(True)
+		note_ts = w.sync_tailscale_routes(True, ips=ts_ips)
 		if note_ts:
 			say(note_ts)
 		subprocess.run(
@@ -450,47 +436,49 @@ def run() -> None:
 		)
 		say("DNS link-tun = " + dns_list + " через туннель (" + (_out(dns) or "записан") + ")")
 		# flushdns не зовём: на чужих ПК сбивает Tailscale/резолв в момент перехвата маршрута.
-		# Ранний сигнал, если резолв всё ещё мёртв (не ждать минут проб).
-		import socket as _socket
-
-		for name in ("chatgpt.com", "www.youtube.com", "agentn.api5.cursor.sh"):
-			try:
-				infos = _socket.getaddrinfo(name, 443, _socket.AF_INET, _socket.SOCK_STREAM)
-				ips = ", ".join(sorted({ai[4][0] for ai in infos})[:3])
-				say(f"DNS check {name} → {ips}")
-			except OSError as exc:
-				say(f"DNS check {name} FAIL: {exc}")
-				dns_failed.append(name)
-		if dns_failed:
-			import vpn_report
-
-			vpn_report.auto_bg(f"dns fail на {node.name}: " + ",".join(dns_failed))
-		say("ЖДИ. Проверяю агент Cursor уже без SOCKS, через адаптер.")
-		again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
-		say("адаптер " + _fmt(again))
+		# Все три цели проверяем параллельно; при стартовом dns/refused/timeout повторяем только упавшие.
+		t_cur = vpn_link._target_by_id("cursor")
+		t_gpt = vpn_link._target_by_id("gpt")
+		t_yt = vpn_link._target_by_id("youtube")
+		say("ЖДИ. Проверяю Cursor, GPT и YouTube через адаптер.")
+		by_id = {it.target: it for it in vpn_link.probe_many((t_cur, t_gpt, t_yt), 10, None)}
+		again, gpt, yt = by_id["cursor"], by_id["gpt"], by_id["youtube"]
+		say("адаптер " + _fmt(again) + "; " + _fmt(gpt) + "; " + _fmt(yt))
 		for attempt in range(5):
-			if again.ok or again.klass not in ("dns", "refused", "timeout"):
+			if _stopped():
 				break
-			say("ЖДИ. Имя ещё не резолвится, повтор " + str(attempt + 1) + ". Это не откат.")
-			time.sleep(1.5)
-			again = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
-			say("повтор " + _fmt(again))
+			retry_list = []
+			if not again.ok and again.klass in ("dns", "refused", "timeout"):
+				retry_list.append(t_cur)
+			# Пока cursor прогревается, или если gpt/yt словили только стартовый dns — перепроверим их вместе.
+			if not gpt.ok and (gpt.klass == "dns" or (not again.ok and gpt.klass in ("refused", "timeout"))):
+				retry_list.append(t_gpt)
+			if not yt.ok and (yt.klass == "dns" or (not again.ok and yt.klass in ("refused", "timeout"))):
+				retry_list.append(t_yt)
+			if not retry_list:
+				break
+			# После dns-промаха (15мс) ждём коротко, чтобы не терять секунды на прогрев TUN DNS.
+			time.sleep(0.6 if all(by_id[t.id].klass == "dns" for t in retry_list) else 1.2)
+			for it in vpn_link.probe_many(retry_list, 10, None):
+				by_id[it.target] = it
+			again, gpt, yt = by_id["cursor"], by_id["gpt"], by_id["youtube"]
+			say("повтор " + str(attempt + 1) + ": " + "; ".join(_fmt(by_id[t.id]) for t in retry_list))
+		if _stopped():
+			result_text = "Остановлено из окна Link."
+			say(result_text)
+			return
 		if not again.ok:
+			if again.klass == "dns":
+				dns_failed.append("agentn.api5.cursor.sh")
+				import vpn_report
+
+				vpn_report.auto_bg(f"dns fail на {node.name}: agentn.api5.cursor.sh")
 			say(f"Cursor не открылся через {node.name} — автопереключение")
 			sel.record_failure(node)
 			failed_keys.add(sel.node_key(node))
 			session.stop()
 			switches += 1
 			continue
-		extra = vpn_link.probe_many(
-			(vpn_link._target_by_id("gpt"), vpn_link._target_by_id("youtube")),
-			10,
-			None,
-		)
-		by_id = {it.target: it for it in extra}
-		gpt = by_id["gpt"]
-		yt = by_id["youtube"]
-		say("адаптер " + _fmt(gpt) + "; " + _fmt(yt))
 		sel.record_success(node, again.ms)
 		_publish(
 			"up",
@@ -527,6 +515,16 @@ def run() -> None:
 			if check.ok:
 				fails = 0
 				sel.record_success(node, check.ms)
+				# Раз в несколько удачных проб обновляем gpt/yt — иначе точки врут неделями.
+				if int(time.monotonic()) // 20 % 3 == 0:
+					extra = vpn_link.probe_many(
+						(vpn_link._target_by_id("gpt"), vpn_link._target_by_id("youtube")),
+						10,
+						None,
+					)
+					by_id = {it.target: it for it in extra}
+					gpt = by_id.get("gpt", gpt)
+					yt = by_id.get("youtube", yt)
 				_publish(
 					"up",
 					"tun",
@@ -536,6 +534,15 @@ def run() -> None:
 				)
 				continue
 			fails += 1
+			# При сбое Cursor не оставляем старый зелёный GPT/YT — перепроверяем.
+			extra = vpn_link.probe_many(
+				(vpn_link._target_by_id("gpt"), vpn_link._target_by_id("youtube")),
+				10,
+				None,
+			)
+			by_id = {it.target: it for it in extra}
+			gpt = by_id.get("gpt", gpt)
+			yt = by_id.get("youtube", yt)
 			_publish(
 				"search" if fails < 2 else "down",
 				"tun",
@@ -560,7 +567,7 @@ def run() -> None:
 		return
 
 	probe_failed = True
-	result_text = "Исчерпаны попытки автопереключения. Возвращаю Happ."
+	result_text = "Исчерпаны попытки автопереключения. Link останавливается. Чужие VPN не трогал."
 	say(result_text)
 
 

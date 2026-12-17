@@ -116,26 +116,9 @@ def _probe(name: str, target: vpn_link.Target) -> vpn_link.ProbeResult:
 	return item
 
 
-def _happ_intact() -> None:
-	start = _ps("(Get-CimInstance Win32_Service -Filter \"Name='HappService'\").StartMode")
-	say(
-		"Happ на месте: файл "
-		+ ("есть" if HAPP_EXE.is_file() else "ПРОПАЛ")
-		+ ", автозапуск службы "
-		+ (start or "не прочитан")
-		+ ". Чтобы вернуть туннель: кнопка питания в окне Happ."
-	)
-
-
 def _restore(why: str) -> None:
-	say(why + " Включаю службу Happ обратно. Файлы не удалял.")
-	try:
-		w.HAPP_HANDOFF.write_text("1", encoding="utf-8")
-	except OSError:
-		pass
-	note = w.start_happ_service()
-	say(note or "Служба не подняла туннель. Открой окно Happ и нажми питание. Программа Happ на диске.")
-	_happ_intact()
+	say(why + " Чужие VPN (Happ/Karing) не трогаю — включи сам, если нужно.")
+	w.start_happ_service()
 
 
 def run() -> int:
@@ -144,16 +127,11 @@ def run() -> int:
 		"Where-Object { $_.CommandLine -match 'Stop-Process -Id' -and $_.CommandLine -match 'route delete' } | "
 		"ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
 	)
-	if not w.happ_tunnel_up() and _via("142.251.150.4") == "link-tun":
-		say("Happ уже выключен, маршрут уже Link. Только проверяю сайты.")
-	else:
-		say("ЖДИ. Снимаю туннель Happ. Службу не отключаю и программу не удаляю.")
-		note = w.release_happ_tunnel()
-		if note.startswith("не отпущен"):
-			say(note + " Link не переключал.")
-			_happ_intact()
-			return 2
-		say(note or "Туннель Happ и так был выключен.")
+	note = w.release_happ_tunnel()
+	if note:
+		say(note)
+	elif _via("142.251.150.4") == "link-tun":
+		say("Маршрут уже Link. Только проверяю сайты.")
 	via = _via("142.251.150.4")
 	say("маршрут YouTube: " + (via or "неизвестно"))
 	if via != "link-tun":
@@ -165,7 +143,7 @@ def run() -> int:
 		if cursor.ok:
 			break
 		if cursor.klass in ("dns", "refused", "timeout") and attempt < 3:
-			say("ЖДИ. Короткий обрыв после снятия Happ, это ещё не откат.")
+			say("ЖДИ. Короткий обрыв маршрута, это ещё не откат.")
 			time.sleep(2)
 			continue
 		break
@@ -183,7 +161,6 @@ def run() -> int:
 	)
 	if yt.ok and discord.ok and google.ok:
 		say("Рабочее: Cursor, YouTube, Discord и Google идут через Link.")
-		_happ_intact()
 		return 0
 	say(
 		"Cursor через Link жив. YouTube="
@@ -192,9 +169,8 @@ def run() -> int:
 		+ discord.klass
 		+ ", Google="
 		+ google.klass
-		+ ". Happ не включаю, иначе он снова заберёт эти сайты. Вернуть его можно кнопкой питания."
+		+ ". Чужие VPN не трогал."
 	)
-	_happ_intact()
 	return 0
 
 
@@ -205,7 +181,7 @@ def main() -> int:
 		pass
 	ctypes.windll.kernel32.SetConsoleTitleW("Link — один перевод")
 	if not _admin():
-		say("НУЖНО ТЕБЕ: подтверди права. Happ после этого выключится как туннель, не как программа.")
+		say("НУЖНО ТЕБЕ: подтверди права.")
 		if not _elevate():
 			say("Права не даны. Ничего не менял.")
 			return 2

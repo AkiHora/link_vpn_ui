@@ -108,7 +108,7 @@ def pack(note: str = "") -> dict[str, Any]:
 		"host": socket.gethostname(),
 		"platform": platform.platform(),
 		"python": platform.python_version(),
-		"zapret_winws": _tasklist_hit("winws.exe"),
+		"zapret_winws": _tasklist_hit("winws.exe") or _tasklist_hit("winws2.exe"),
 		"happ": _tasklist_hit("Happ.exe"),
 		"status": status,
 		"zapret_mode": _tail(VPN_DIR / "vpn_link_zapret_mode.txt", 5),

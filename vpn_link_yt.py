@@ -154,13 +154,8 @@ def _os(name: str, target: vpn_link.Target) -> vpn_link.ProbeResult:
 
 
 def _restore(why: str) -> None:
-	say(why + " Включаю Happ.")
-	try:
-		w.HAPP_HANDOFF.write_text("1", encoding="utf-8")
-	except OSError:
-		pass
-	note = w.start_happ_service()
-	say(note or "Happ не поднялся. Открой окно и нажми питание.")
+	say(why + " Чужие VPN (Happ/Karing) не трогаю — включи сам, если нужно.")
+	w.start_happ_service()  # только чистит старый handoff-флаг
 
 
 def run() -> int:
@@ -172,26 +167,24 @@ def run() -> int:
 	files = sorted(Path(os.environ["TEMP"]).glob("vpn_proxy_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
 	src = next((p for p in files if '"tun"' in p.read_text(encoding="utf-8")), None)
 	if src is None:
-		say("Конфиг туннеля не найден. Happ не трогаю.")
+		say("Конфиг туннеля не найден.")
 		return 2
 	cfg = _patch(src)
 	old = (_listeners(18080) or [0])[0]
-	say("ЖДИ. Обновляю правила Google. Happ пока не снимаю, этот чат не должен оборваться.")
+	say("ЖДИ. Обновляю правила Google. Чужие VPN не трогаю.")
 	new = _restart(cfg, old)
-	say(f"xray перезапущен, pid={new}. Проверяю через SOCKS, маршрут системы ещё прежний.")
+	say(f"xray перезапущен, pid={new}. Проверяю через SOCKS.")
 	time.sleep(0.6)
 	yt = _socks("https://www.youtube.com/generate_204", "youtube")
 	google = _socks("https://www.google.com/generate_204", "google")
 	discord = _socks("https://discord.com/app", "discord")
 	if not (yt.ok and discord.ok):
-		say("SOCKS не открыл YouTube или Discord. Маршрут Happ не менял.")
+		say("SOCKS не открыл YouTube или Discord.")
 		return 1
-	say("SOCKS зелёный. ЖДИ. Снимаю Happ и проверяю уже систему.")
+	say("SOCKS зелёный. Проверяю уже систему.")
 	note = w.release_happ_tunnel()
-	if note.startswith("не отпущен"):
+	if note:
 		say(note)
-		return 2
-	say(note or "Happ и так был выключен.")
 	cursor = None
 	for attempt in range(4):
 		cursor = _os("cursor", vpn_link._target_by_id("cursor"))

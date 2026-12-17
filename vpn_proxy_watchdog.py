@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Свой VPN-прокси без Happ: Xray SOCKS/HTTP + автопереключение нод.
+Свой VPN-прокси: Xray SOCKS/HTTP + автопереключение нод.
 
-Админка не нужна. Happ на ПК лучше выключить (иначе конфликт).
+Чужие VPN (Happ/Karing) не управляем — только предупреждаем выключить при конфликте.
 
 Запуск:
   python vpn_proxy_watchdog.py
@@ -104,9 +104,149 @@ ZAPRET_DIRECT = (
 	"discord.media",
 	"discord.co",
 	"discordcdn.com",
+	# Suno: страница на Cloudflare, mp3 с cdn*.suno.ai (CloudFront) —
+	# без direct при winws уходит в тоннель; нужно на провод к Zapret.
+	"suno.com",
+	"suno.ai",
 )
 PROXY_BACKUP = VPN_DIR / "vpn_proxy_proxy_backup.json"
 HAPP_HANDOFF = VPN_DIR / "vpn_happ_handoff.txt"
+USER_BYPASS_FILE = VPN_DIR / "vpn_user_bypass.txt"
+
+_DOMAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_STRIP_PREFIXES = ("www.", "www2.", "m.", "mobile.")
+
+
+def normalize_bypass_domain(raw: str) -> tuple[str, str]:
+	"""Превращает ввод пользователя (ссылка на страницу, текст со ссылкой, *.домен, IDN)
+	в ASCII-домен для Xray. Возвращает (domain, error)."""
+	import ipaddress
+	import re
+	import urllib.parse
+
+	text = (raw or "").replace("\ufeff", "").replace("\u200b", "").replace("\u200c", "").replace("\u200d", "").replace("\u00a0", " ")
+	text = text.replace("\\", "/").strip()
+	if not text:
+		return "", "введи домен"
+
+	# Если вставили текст из мессенджера со ссылкой — вытаскиваем первую ссылку.
+	if any(ch.isspace() for ch in text):
+		match = re.search(r"https?:/+[^\s\"'<>)}]+", text, flags=re.IGNORECASE)
+		if match:
+			text = match.group(0)
+
+	# Убираем внешние кавычки, скобки и случайную пунктуацию по краям.
+	text = text.strip(" \t\r\n\"'<>()[]{};,")
+	if not text:
+		return "", "введи домен"
+
+	# Чиним частые опечатки схемы: //site, https:/site, https:site.
+	text = re.sub(r"^(https?):/*", r"\1://", text, flags=re.IGNORECASE)
+	if text.startswith("//"):
+		text = "https:" + text
+
+	# Пробелы допустимы только в пути/параметрах (после /, ?, #), не внутри самого домена.
+	if "://" in text:
+		scheme, rest = text.split("://", 1)
+		head = re.split(r"[/?#]", rest, maxsplit=1)[0]
+		if any(ch.isspace() for ch in head):
+			return "", "некорректный домен"
+		text = f"{scheme}://{rest.split()[0]}"
+	else:
+		head = re.split(r"[/?#]", text, maxsplit=1)[0]
+		if any(ch.isspace() for ch in head):
+			return "", "некорректный домен"
+		text = "https://" + text.split()[0]
+
+	# Убираем *. и возможную пунктуацию после схемы (например https://*.site.com).
+	text = re.sub(r"^(https?://)\*\.", r"\1", text, flags=re.IGNORECASE)
+
+	try:
+		host = (urllib.parse.urlparse(text).hostname or "").strip().strip(".")
+	except ValueError:
+		return "", "некорректный домен"
+	if not host:
+		return "", "некорректный домен"
+	try:
+		ipaddress.ip_address(host)
+		return "", "нужен домен, не IP"
+	except ValueError:
+		pass
+
+	# www / m / mobile — почти всегда имеют в виду сам сайт.
+	changed = True
+	while changed:
+		changed = False
+		for pref in _STRIP_PREFIXES:
+			if host.startswith(pref) and "." in host[len(pref):]:
+				host = host[len(pref):]
+				changed = True
+				break
+
+	try:
+		host = host.encode("idna").decode("ascii").lower()
+	except UnicodeError:
+		return "", "некорректный домен"
+	if len(host) > 253 or "." not in host:
+		return "", "некорректный домен"
+	if not re.fullmatch(rf"{_DOMAIN_LABEL_RE}(?:\.{_DOMAIN_LABEL_RE})+", host):
+		return "", "некорректный домен"
+	return host, ""
+
+
+def display_bypass_domain(domain: str) -> str:
+	try:
+		return domain.encode("ascii").decode("idna")
+	except UnicodeError:
+		return domain
+
+
+def load_user_bypass() -> list[str]:
+	"""Пользовательские домены-исключения (идут мимо VPN напрямую)."""
+	if not USER_BYPASS_FILE.is_file():
+		return []
+	try:
+		lines = USER_BYPASS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+	except OSError:
+		return []
+	out: list[str] = []
+	seen: set[str] = set()
+	for line in lines:
+		line = line.strip()
+		if not line or line.startswith("#"):
+			continue
+		dom, err = normalize_bypass_domain(line)
+		if err or dom in seen:
+			continue
+		seen.add(dom)
+		out.append(dom)
+	return out
+
+
+def _save_user_bypass(items: list[str]) -> str:
+	try:
+		text = ("\n".join(items) + "\n") if items else ""
+		USER_BYPASS_FILE.write_text(text, encoding="utf-8")
+		return ""
+	except OSError as exc:
+		return f"не сохранилось: {exc.strerror or exc}"
+
+
+def add_user_bypass(raw: str) -> str:
+	dom, err = normalize_bypass_domain(raw)
+	if err:
+		return err
+	items = load_user_bypass()
+	if dom in items:
+		return "уже в списке"
+	items.append(dom)
+	return _save_user_bypass(items)
+
+
+def remove_user_bypass(domain: str) -> None:
+	target = (domain or "").strip().lower()
+	items = [d for d in load_user_bypass() if d != target]
+	_save_user_bypass(items)
 
 
 # Эти сети уходят на роутер, только пока Запрет запущен.
@@ -139,13 +279,7 @@ _zapret_block_logged = False
 
 
 def zapret_running() -> bool:
-	out = subprocess.run(
-		["tasklist", "/FI", "IMAGENAME eq winws.exe", "/NH"],
-		capture_output=True,
-		text=True,
-		creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-	)
-	return "winws.exe" in (out.stdout or "")
+	return _process_running("winws.exe") or _process_running("winws2.exe")
 
 
 def _mask(prefix: int) -> str:
@@ -153,25 +287,49 @@ def _mask(prefix: int) -> str:
 	return ".".join(str((bits >> shift) & 255) for shift in (24, 16, 8, 0))
 
 
-def physical_gateway() -> str:
+_phys_route_cache: tuple[float, tuple[str, str, str]] = (0.0, ("", "", ""))
+
+
+def physical_route() -> tuple[str, str, str]:
+	"""(InterfaceAlias, NextHop, InterfaceIndex) активного (Status=Up) физического uplink.
+	Исключает виртуальные/VPN адаптеры и мёртвые интерфейсы со старым маршрутом 0.0.0.0/0."""
+	global _phys_route_cache
+	now = time.monotonic()
+	cached_ts, cached_val = _phys_route_cache
+	if cached_val[0] and now - cached_ts < 5.0:
+		return cached_val
 	proc = subprocess.run(
 		[
 			"powershell",
 			"-NoProfile",
 			"-Command",
 			"[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+			"$up = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -ExpandProperty ifIndex); "
 			"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
-			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL|Radmin|Tailscale' } | "
-			"Sort-Object RouteMetric | Select-Object -First 1; "
-			"if ($r) { $r.NextHop }",
+			"Where-Object { $up -contains $_.InterfaceIndex -and $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL|Radmin|Tailscale' } | "
+			"Sort-Object RouteMetric, InterfaceIndex | Select-Object -First 1; "
+			"if ($r) { '{0}|{1}|{2}' -f $r.InterfaceAlias, $r.NextHop, $r.InterfaceIndex }",
 		],
 		capture_output=True,
 		creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
 	)
 	text = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
-	if text.count(".") == 3 and text != "0.0.0.0":
-		return text
-	return ""
+	parts = text.split("|")
+	if len(parts) != 3:
+		return "", "", ""
+	alias, hop, ifidx = (p.strip() for p in parts)
+	if hop.count(".") != 3 or hop == "0.0.0.0":
+		hop = ""
+	if not ifidx.isdigit():
+		ifidx = ""
+	res = (alias, hop, ifidx)
+	if alias:
+		_phys_route_cache = (now, res)
+	return res
+
+
+def physical_gateway() -> str:
+	return physical_route()[1]
 
 
 def _public_v4(ip: str) -> bool:
@@ -313,70 +471,55 @@ _ts_routes_on: list[str] = []
 
 
 def _physical_ifindex() -> str:
-	proc = subprocess.run(
-		[
-			"powershell",
-			"-NoProfile",
-			"-Command",
-			"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
-			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL|Radmin|Tailscale' } | "
-			"Sort-Object RouteMetric | Select-Object -First 1; "
-			"if ($r) { $r.InterfaceIndex }",
-		],
-		capture_output=True,
-		creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-	)
-	text = (proc.stdout or b"").decode("utf-8", "replace").strip()
-	return text if text.isdigit() else ""
+	return physical_route()[2]
 
 
-def sync_tailscale_routes(enable: bool) -> str:
+def sync_tailscale_routes(enable: bool, ips: list[str] | None = None) -> str:
 	"""Host-маршруты DERP/controlplane мимо link-tun. Иначе Tailscale по DERP отваливается."""
+	from concurrent.futures import ThreadPoolExecutor
+
 	global _ts_routes_on
 	flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+	def _del(ip: str) -> None:
+		subprocess.run(["route", "delete", ip], capture_output=True, creationflags=flags)
+
 	if not enable:
-		for ip in list(_ts_routes_on):
-			subprocess.run(["route", "delete", ip], capture_output=True, creationflags=flags)
+		old = list(_ts_routes_on)
+		if old:
+			with ThreadPoolExecutor(max_workers=min(8, len(old))) as pool:
+				list(pool.map(_del, old))
 		_ts_routes_on = []
 		return "маршруты Tailscale сняты"
-	hop = physical_gateway()
-	ifindex = _physical_ifindex()
+	_, hop, ifindex = physical_route()
 	if not hop:
 		return "шлюз для Tailscale не найден"
-	ips = tailscale_direct_ips()
+	if ips is None:
+		ips = tailscale_direct_ips()
 	if not ips:
 		return "IP Tailscale не собрал"
-	# Снимаем прошлые, ставим заново на физический ifIndex.
-	for ip in list(_ts_routes_on):
+	ip_set = set(ips)
+	stale = [ip for ip in _ts_routes_on if ip not in ip_set]
+	if stale:
+		with ThreadPoolExecutor(max_workers=min(8, len(stale))) as pool:
+			list(pool.map(_del, stale))
+
+	def _set(ip: str) -> None:
 		subprocess.run(["route", "delete", ip], capture_output=True, creationflags=flags)
-	_ts_routes_on = []
-	for ip in ips:
 		cmd = ["route", "add", ip, "mask", "255.255.255.255", hop]
 		if ifindex:
 			cmd.extend(["if", ifindex])
-		subprocess.run(["route", "delete", ip], capture_output=True, creationflags=flags)
 		subprocess.run(cmd, capture_output=True, creationflags=flags)
-		_ts_routes_on.append(ip)
+
+	with ThreadPoolExecutor(max_workers=min(8, len(ips))) as pool:
+		list(pool.map(_set, ips))
+	_ts_routes_on = list(ips)
 	return f"Tailscale мимо туннеля: {len(_ts_routes_on)} IP через {hop} if={ifindex or '?'}"
 
 
 def physical_iface() -> str:
 	"""Имя физического адаптера, через который ходит uplink. Пусто, если не нашли."""
-	proc = subprocess.run(
-		[
-			"powershell",
-			"-NoProfile",
-			"-Command",
-			"[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-			"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
-			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL|Radmin|Tailscale' } | "
-			"Sort-Object RouteMetric | Select-Object -First 1; "
-			"if ($r) { $r.InterfaceAlias }",
-		],
-		capture_output=True,
-		creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-	)
-	return (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+	return physical_route()[0]
 
 
 def happ_tunnel_up() -> bool:
@@ -392,49 +535,105 @@ def happ_tunnel_up() -> bool:
 	return "Connected" in text or "Подключен" in text
 
 
-def release_happ_tunnel() -> str:
-	"""Пустая строка — туннеля не было. Иначе короткая фраза, с «не отпущен» при ошибке."""
-	if not happ_tunnel_up():
-		return ""
-	proc = subprocess.run(
-		["sc.exe", "stop", "HappService"],
+def _process_running(image: str) -> bool:
+	out = subprocess.run(
+		["tasklist", "/FI", f"IMAGENAME eq {image}", "/NH"],
+		capture_output=True,
+		text=True,
+		creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+	)
+	return image.lower() in (out.stdout or "").lower()
+
+
+def _win_system_proxy_on() -> bool:
+	"""Системный прокси Windows включён (режим «Системный…» у Karing и аналоги)."""
+	try:
+		with winreg.OpenKey(
+			winreg.HKEY_CURRENT_USER,
+			r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+			0,
+			winreg.KEY_QUERY_VALUE,
+		) as key:
+			return int(winreg.QueryValueEx(key, "ProxyEnable")[0]) == 1
+	except (OSError, ValueError):
+		return False
+
+
+def _iface_connected_named(*needles: str) -> bool:
+	"""Есть ли Connected/Подключен интерфейс, в имени которого есть одно из needles."""
+	out = subprocess.run(
+		["netsh", "interface", "show", "interface"],
 		capture_output=True,
 		text=True,
 		encoding="utf-8",
 		errors="replace",
 		creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
 	)
-	for _ in range(25):
-		if not happ_tunnel_up():
-			HAPP_HANDOFF.write_text("1", encoding="utf-8")
-			return "туннель Happ отпущен, YouTube и Discord остаются Запрету"
-		time.sleep(0.4)
-	detail = " ".join((proc.stdout or proc.stderr or "").split())
-	return "не отпущен: " + (detail or "адаптер happ-xray всё ещё поднят")
+	text = (out.stdout or "").lower()
+	for line in text.splitlines():
+		if "connected" not in line and "подключен" not in line:
+			continue
+		if any(n.lower() in line for n in needles):
+			return True
+	return False
+
+
+def karing_capturing() -> bool:
+	"""Karing реально перехватывает трафик: системный прокси или свой TUN.
+	Открытое окно с выключенным «Системный…» — не конфликт."""
+	if not _process_running("Karing.exe"):
+		return False
+	if _win_system_proxy_on():
+		return True
+	# TUN-режим Karing / sing-box — отдельный адаптер, не link-tun.
+	return _iface_connected_named("karing", "sing-box", "meta")
+
+
+def foreign_vpns_active() -> list[str]:
+	"""Чужие VPN, которые реально перехватывают сеть (для жёлтого режима UI)."""
+	found: list[str] = []
+	# Happ.exe / Karing.exe часто висят без туннеля — это ещё не конфликт.
+	if happ_tunnel_up():
+		found.append("Happ")
+	if karing_capturing():
+		found.append("Karing")
+	return found
+
+
+def foreign_vpns_hint() -> list[str]:
+	"""Текст «выключи X» только при реальном перехвате, не из‑за открытого окна."""
+	return foreign_vpns_active()
+
+
+def warn_foreign_vpns() -> str:
+	names = foreign_vpns_hint()
+	if not names:
+		return ""
+	who = " и ".join(names)
+	return (
+		f"Обнаружен {who}. Выключи его сам в своём окне — "
+		"Link чужими VPN не управляет, иначе будет конфликт маршрутов."
+	)
+
+
+def release_happ_tunnel() -> str:
+	"""Раньше гасил HappService. Теперь только подсказка; чужие VPN не трогаем."""
+	try:
+		if HAPP_HANDOFF.is_file():
+			HAPP_HANDOFF.unlink()
+	except OSError:
+		pass
+	return warn_foreign_vpns()
 
 
 def start_happ_service() -> str:
-	"""Поднять Happ обратно. Пустая строка — мы его не гасили и он не нужен."""
-	if not HAPP_HANDOFF.is_file():
-		return ""
-	subprocess.run(
-		["sc.exe", "start", "HappService"],
-		capture_output=True,
-		text=True,
-		encoding="utf-8",
-		errors="replace",
-		creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-	)
-	for _ in range(25):
-		if happ_tunnel_up():
-			try:
-				HAPP_HANDOFF.unlink()
-			except OSError:
-				pass
-			return "туннель Happ поднят обратно"
-		time.sleep(0.4)
-	return "Happ не поднялся сам. Открой его окно и нажми питание."
-
+	"""Раньше поднимал Happ обратно. Больше не трогаем — пользователь включает сам."""
+	try:
+		if HAPP_HANDOFF.is_file():
+			HAPP_HANDOFF.unlink()
+	except OSError:
+		pass
+	return ""
 
 def clear_dead_link_proxy() -> bool:
 	"""Если системный прокси Windows смотрит на любой мёртвый локальный порт (127.0.0.1/localhost) — выключить."""
@@ -506,6 +705,14 @@ def build_runtime_config(
 		"network": "udp,tcp",
 		"outboundTag": "dns-out",
 	})
+	# Явные исключения пользователя — всегда мимо VPN, даже без Запрета и раньше ZAPRET_PROXY_FORCE.
+	user_bypass = load_user_bypass()
+	if user_bypass:
+		rules.append({
+			"type": "field",
+			"domain": [f"domain:{name}" for name in user_bypass],
+			"outboundTag": "direct",
+		})
 	if zapret_running():
 		# Сломанные CDN раньше domain→direct, иначе SNI ytimg снова уйдёт на провод.
 		if ZAPRET_PROXY_FORCE:
@@ -618,6 +825,9 @@ def write_status(data: dict[str, Any]) -> None:
 
 def _proxy_override() -> str:
 	parts = ["localhost", "127.*", "10.*", "192.168.*", "*.local", "<local>", "*.ru", "*.su", "*.xn--p1ai"]
+	for name in load_user_bypass():
+		parts.append(name)
+		parts.append("*." + name)
 	if zapret_running():
 		for name in ZAPRET_DIRECT:
 			parts.append(name)

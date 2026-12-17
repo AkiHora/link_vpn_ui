@@ -172,6 +172,7 @@ button.back {
 }
 .shtitle { font-size: 13px; letter-spacing: 0.22em; color: #8b95a8; text-transform: uppercase; }
 .opts { display: flex; flex-direction: column; gap: 10px; }
+.opts:empty { display: none; }
 .add { display: flex; gap: 8px; align-items: center; }
 .sublink { flex: 1; }
 .sublink .q-field__control {
@@ -186,20 +187,25 @@ button.save {
 	letter-spacing: 0.12em; font-size: 12px;
 }
 .opt {
-	display: flex; align-items: center; justify-content: space-between;
+	display: flex; align-items: center; justify-content: space-between; gap: 10px;
 	height: 52px; padding: 0 14px; border-radius: 12px;
 	border: 1px solid #222833; background: #0c1018;
 }
 .optname {
 	font-size: 12px; letter-spacing: 0.22em; text-transform: uppercase; color: #6ef3d0;
 }
+.optname.domain {
+	letter-spacing: 0.04em; text-transform: none; color: #d7deea;
+	min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 button.del {
 	width: 32px; height: 32px; border-radius: 10px; padding: 0; cursor: pointer;
-	display: grid; place-items: center;
+	flex-shrink: 0; display: grid; place-items: center;
 	border: 1px solid #2a3142; background: transparent; color: #8b95a8;
 }
 button.del:hover { color: #ff5d6c; border-color: #5a3038; }
 .miss { font-size: 12px; letter-spacing: 0.08em; color: #5c6678; }
+.miss:empty { display: none; }
 button.sw {
 	width: 46px; height: 26px; border-radius: 13px; border: 1px solid #2a3142;
 	background: #121722; padding: 0; cursor: pointer; position: relative;
@@ -233,6 +239,7 @@ _UPDATE_KEEP = frozenset({
 	"LinkVPN.task.ps1",
 	"LinkVPN.lnk",
 	"vpn_panel_settings.json",
+	"vpn_user_bypass.txt",
 	"vpn_proxy_proxy_backup.json",
 	"vpn_sub_cache.json",
 	"vpn_node_stats.json",
@@ -511,11 +518,13 @@ def _remote_newer() -> bool:
 
 def _version_line() -> str:
 	local = _versions.get("local") or _local_version()
+	# * = есть незалитые правки или незапушенные коммиты (версия ещё «сырая»).
+	if _versions.get("dirty") or int(_versions.get("ahead") or 0) > 0:
+		local = f"{local}*"
 	phase = _versions.get("phase") or "idle"
 	if phase == "checking":
 		return f"лок {local} · гит …"
 	if phase == "error":
-		err = (_versions.get("error") or "ошибка")[:40]
 		return f"лок {local} · гит ошибка"
 	remote = _versions.get("remote") or "—"
 	return f"лок {local} · гит {remote}"
@@ -730,7 +739,8 @@ def _log(msg: str) -> None:
 
 
 def _happ_running() -> bool:
-	return vpn_proxy_watchdog.happ_tunnel_up()
+	"""Любой чужой VPN (Happ/Karing) — только индикатор, не управление."""
+	return bool(vpn_proxy_watchdog.foreign_vpns_active())
 
 
 def _engine_pid() -> int:
@@ -832,7 +842,7 @@ class Engine:
 		self._starting = False
 		self.streak_t0 = None
 		try:
-			TRY_STOP.write_text("nohapp", encoding="utf-8")
+			TRY_STOP.write_text("stop", encoding="utf-8")
 		except OSError:
 			pass
 		_log("выключение")
@@ -850,7 +860,7 @@ class Engine:
 				capture_output=True,
 				creationflags=CREATE_NO_WINDOW,
 			)
-			_log("процесс остановлен, Happ не включал")
+			_log("процесс остановлен, чужие VPN не трогал")
 		if gen == self._stop_gen:
 			self._stopping = False
 			self.proc = None
@@ -1024,6 +1034,18 @@ class Face:
 					with save:
 						ui.label("ок")
 				self.sub_hint = ui.label("").classes("miss")
+				ui.label("исключения").classes("shtitle")
+				self.bypass_opts = ui.element("div").classes("opts")
+				self._fill_bypass()
+				with ui.element("div").classes("add"):
+					self.bypass_input = ui.input(placeholder="сайт или ссылка").classes("sublink").props("borderless dark")
+					self.bypass_input.on("keydown.enter", self._save_bypass)
+					bsave = ui.element("button").classes("save")
+					bsave.props("type=button")
+					bsave.on("click", self._save_bypass)
+					with bsave:
+						ui.label("ок")
+				self.bypass_hint = ui.label("").classes("miss")
 				with ui.element("div").classes("rolewrap"):
 					with ui.element("div").classes("verrow"):
 						self.ver_label = ui.label(_version_line()).classes("vertext")
@@ -1082,6 +1104,32 @@ class Face:
 		vpn_link.remove_subscription(name)
 		self.sub_hint.set_text("")
 		self._fill_opts()
+
+	def _fill_bypass(self) -> None:
+		self.bypass_opts.clear()
+		with self.bypass_opts:
+			for dom in vpn_proxy_watchdog.load_user_bypass():
+				with ui.element("div").classes("opt"):
+					ui.label(vpn_proxy_watchdog.display_bypass_domain(dom)).classes("optname domain")
+					btn = ui.element("button").classes("del")
+					btn.props("type=button")
+					btn.on("click", lambda d=dom: self._drop_bypass(d))
+					with btn:
+						ui.label("×")
+
+	def _save_bypass(self, *_a) -> None:
+		err = vpn_proxy_watchdog.add_user_bypass(str(self.bypass_input.value or ""))
+		if err:
+			self.bypass_hint.set_text(err)
+			return
+		self.bypass_input.value = ""
+		self._fill_bypass()
+		self.bypass_hint.set_text("перезапусти Link" if (self.engine.running() or self.engine._starting) else "")
+
+	def _drop_bypass(self, dom: str) -> None:
+		vpn_proxy_watchdog.remove_user_bypass(dom)
+		self._fill_bypass()
+		self.bypass_hint.set_text("перезапусти Link" if (self.engine.running() or self.engine._starting) else "")
 
 	def _show_server(self, text: str, testing: bool, dim: bool) -> None:
 		if dim:
@@ -1196,6 +1244,10 @@ class Face:
 
 	def _open(self, view: str) -> None:
 		self.view = view
+		if view == "settings":
+			self._fill_opts()
+			self._fill_bypass()
+			self.bypass_hint.set_text("")
 		self.paint()
 
 	def _tick(self) -> None:
@@ -1213,6 +1265,8 @@ class Face:
 		state = str(status.get("state") or "")
 		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
 		full = on and all(targets.get(name) == "ok" for name in ("gpt", "youtube", "cursor"))
+		# Жёлтый «partial» только если чужой VPN реально в сети (туннель Happ / Karing),
+		# не из‑за просто открытого Happ.exe — иначе кнопка врёт при живом Link.
 		if not on:
 			mode = "off"
 		elif engine._happ:
@@ -1225,6 +1279,14 @@ class Face:
 			mode = "down"
 		else:
 			mode = "search"
+		hint_foreign = ""
+		try:
+			names = vpn_proxy_watchdog.foreign_vpns_hint()
+			if names and on:
+				hint_foreign = "выключи " + " и ".join(names)
+		except Exception:
+			hint_foreign = ""
+
 		for name in ("off", "up", "search", "down", "partial"):
 			self.ring.classes(remove=name)
 		self.ring.classes(add=mode)
@@ -1233,7 +1295,10 @@ class Face:
 		pwr_kind = {"up": "on", "partial": "wait", "down": "bad", "search": "wait"}.get(mode, "")
 		if pwr_kind:
 			self.pwr.classes(add=pwr_kind)
-		if full:
+		# Таймер пока туннель реально держим (state=up), даже если одна точка временно красная.
+		# Иначе 00:00:00 + зелёный GPT выглядит как ложь.
+		holding = on and state == "up"
+		if holding:
 			if self._clock_epoch is None:
 				self._clock_epoch = time.time() - engine.shown
 			t0 = f"{self._clock_epoch:.3f}"
@@ -1242,6 +1307,7 @@ class Face:
 			self._clock_epoch = None
 			t0 = "0"
 			active = "0"
+
 		if (t0, active) != self._clock_key:
 			self._clock_key = (t0, active)
 			ui.run_javascript(
@@ -1255,10 +1321,10 @@ class Face:
 			self.vpn.set_text(engine.block_msg)
 			self._show_server("—", False, True)
 		elif node or sub:
-			self.vpn.set_text(sub)
+			self.vpn.set_text(hint_foreign or sub)
 			self._show_server(node or "поиск", mode == "search", False)
 		else:
-			self.vpn.set_text("")
+			self.vpn.set_text(hint_foreign)
 			self._show_server("поиск", False, True)
 		phase = str(_versions.get("phase") or "idle")
 		# Одна строка статуса: текущая работа → короткий результат → подсказка по версиям.

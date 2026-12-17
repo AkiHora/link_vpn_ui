@@ -152,9 +152,10 @@ def _gateway() -> str:
 	proc = subprocess.run(
 		[
 			"powershell", "-NoProfile", "-Command",
+			"$up = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -ExpandProperty ifIndex); "
 			"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
-			"Where-Object { $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback' } | "
-			"Sort-Object RouteMetric | Select-Object -First 1; "
+			"Where-Object { $up -contains $_.InterfaceIndex -and $_.InterfaceAlias -notmatch 'happ|link-tun|Loopback|vEthernet|WSL|Radmin|Tailscale' } | "
+			"Sort-Object RouteMetric, InterfaceIndex | Select-Object -First 1; "
 			"if ($r) { $r.NextHop }",
 		],
 		capture_output=True,
