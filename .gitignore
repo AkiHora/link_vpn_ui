@@ -18,6 +18,7 @@ __pycache__/
 *.err
 vpn_link_progress.txt
 vpn_link_progress_now.txt
+vpn_link_last_result.txt
 vpn_link_zapret_mode.txt
 vpn_autotest_*.json
 vpn_instability_*.json

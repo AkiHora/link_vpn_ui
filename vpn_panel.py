@@ -29,6 +29,7 @@ STATUS_FILE = VPN_DIR / "vpn_proxy_status.json"
 PID_FILE = VPN_DIR / "vpn_proxy_watchdog.pid"
 TRY_PID = VPN_DIR / "vpn_link_try.pid"
 TRY_STOP = VPN_DIR / "vpn_link_try.stop"
+LAST_RESULT = VPN_DIR / "vpn_link_last_result.txt"
 ENGINE_LOG = VPN_DIR / "vpn_panel_engine.log"
 CONFIRM_CLOSE_FLAG = VPN_DIR / "vpn_panel_confirm_close.flag"
 UI_PORT = 8791
@@ -88,7 +89,12 @@ button.pwr.bad { color: #ff5d6c; }
 	font-size: 11px; letter-spacing: 0.34em; text-transform: uppercase;
 	color: #6ef3d0;
 }
+.vpn.fail {
+	letter-spacing: 0.04em; text-transform: none; color: #e6a06a;
+	max-width: 300px; line-height: 1.35; white-space: normal; text-align: center;
+}
 .place.dim .vpn { min-height: 0; color: transparent; }
+.place.dim .vpn.fail { min-height: 14px; color: #e6a06a; }
 .srvbox {
 	position: relative; width: 320px; height: 22px; overflow: hidden;
 }
@@ -729,6 +735,17 @@ def _read_status() -> dict:
 		return {}
 
 
+def _read_last_result() -> str:
+	try:
+		text = LAST_RESULT.read_text(encoding="utf-8").strip()
+	except OSError:
+		return ""
+	# Не показываем успешный итог как «ошибку» под кнопкой.
+	if not text or text.startswith("Link держит"):
+		return ""
+	return text[:160]
+
+
 def _log(msg: str) -> None:
 	line = time.strftime("%H:%M:%S") + "  " + msg
 	try:
@@ -769,6 +786,8 @@ class Engine:
 		self._stop_gen = 0
 		self._starting = False
 		self.block_msg = ""
+		self.last_fail = ""
+		self._was_active = self.running()
 		self.pre_summary = ""
 		vpn_proxy_watchdog.clear_dead_link_proxy()
 		threading.Thread(target=self._happ_loop, name="happ-watch", daemon=True).start()
@@ -805,6 +824,11 @@ class Engine:
 		if self.block_msg:
 			_log("включение отменено: " + self.block_msg)
 			return
+		self.last_fail = ""
+		try:
+			LAST_RESULT.unlink(missing_ok=True)
+		except OSError:
+			pass
 		vpn_proxy_watchdog.clear_dead_link_proxy()
 		self.streak_t0 = None
 		try:
@@ -884,6 +908,15 @@ class Engine:
 		on = self.running()
 		if on:
 			self._starting = False
+			self._was_active = True
+			self.last_fail = ""
+		elif self._was_active:
+			self._was_active = False
+			# Показываем причину только если процесс реально работал в этой сессии и сам упал.
+			if not self._stopping:
+				fail = _read_last_result()
+				if fail and not fail.startswith("Остановлено"):
+					self.last_fail = fail
 		status = _read_status() if on else {}
 		self._note(on, status)
 		targets = status.get("targets") if isinstance(status.get("targets"), dict) else {}
@@ -1317,15 +1350,26 @@ class Face:
 		self.steps.set_content(_step_html(on, engine._starting, state, str(status.get("phase") or ""), full))
 		node = str(status.get("node") or "").strip() if on else ""
 		sub = self._vpn_name(node, str(status.get("sub") or "").strip()) if on else ""
+		live_note = str(status.get("note") or "").strip() if on else ""
+		fail_text = ""
 		if not on:
-			self.vpn.set_text(engine.block_msg)
+			fail_text = engine.block_msg or engine.last_fail
+			self.vpn.set_text(fail_text)
 			self._show_server("—", False, True)
+		elif live_note and mode in ("search", "down"):
+			fail_text = live_note
+			self.vpn.set_text(live_note)
+			self._show_server(node or "поиск", mode == "search", False)
 		elif node or sub:
 			self.vpn.set_text(hint_foreign or sub)
 			self._show_server(node or "поиск", mode == "search", False)
 		else:
 			self.vpn.set_text(hint_foreign)
 			self._show_server("поиск", False, True)
+		if fail_text:
+			self.vpn.classes(add="fail")
+		else:
+			self.vpn.classes(remove="fail")
 		phase = str(_versions.get("phase") or "idle")
 		# Одна строка статуса: текущая работа → короткий результат → подсказка по версиям.
 		if self._job:

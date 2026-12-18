@@ -26,6 +26,7 @@ PID_FILE = VPN_DIR / "vpn_link_try.pid"
 STOP_FILE = VPN_DIR / "vpn_link_try.stop"
 LOG_FILE = VPN_DIR / "vpn_link_progress.txt"
 NOW_FILE = VPN_DIR / "vpn_link_progress_now.txt"
+LAST_RESULT = VPN_DIR / "vpn_link_last_result.txt"
 XRAY_LOG = VPN_DIR / "vpn_xray_last.log"
 
 _cleaned = False
@@ -214,15 +215,32 @@ def _fmt(item: vpn_link.ProbeResult) -> str:
 	return f"{item.target}={item.klass} http={item.http} {int(item.ms)}мс{err}"
 
 
-def _publish(state: str, phase: str, node: str, targets: dict[str, str] | None = None, sub: str = "") -> None:
-	w.write_status({
+def _publish(state: str, phase: str, node: str, targets: dict[str, str] | None = None, sub: str = "", note: str = "") -> None:
+	payload = {
 		"state": state,
 		"phase": phase,
 		"pid": os.getpid(),
 		"node": node,
 		"sub": sub,
 		"targets": targets or {},
-	})
+	}
+	if note:
+		payload["note"] = note
+	w.write_status(payload)
+
+
+def _remember_result(text: str) -> None:
+	msg = (text or "").strip()
+	if not msg:
+		return
+	try:
+		LAST_RESULT.write_text(msg, encoding="utf-8")
+	except OSError:
+		pass
+	try:
+		NOW_FILE.write_text(msg, encoding="utf-8")
+	except OSError:
+		pass
 
 
 def cleanup() -> None:
@@ -436,44 +454,52 @@ def run() -> None:
 		)
 		say("DNS link-tun = " + dns_list + " через туннель (" + (_out(dns) or "записан") + ")")
 		# flushdns не зовём: на чужих ПК сбивает Tailscale/резолв в момент перехвата маршрута.
-		# Все три цели проверяем параллельно; при стартовом dns/refused/timeout повторяем только упавшие.
+		# После смены DNS на TUN Windows ~5–15с может отдавать dns fail, хотя SOCKS-узел живой.
+		# Ждём прогрева по дедлайну, а не 5 коротких попыток — иначе «2 минуты тыканья» и тишина.
 		t_cur = vpn_link._target_by_id("cursor")
 		t_gpt = vpn_link._target_by_id("gpt")
 		t_yt = vpn_link._target_by_id("youtube")
-		say("ЖДИ. Проверяю Cursor, GPT и YouTube через адаптер.")
+		say("ЖДИ. Прогреваю DNS туннеля и проверяю Cursor, GPT и YouTube.")
+		time.sleep(1.0)
 		by_id = {it.target: it for it in vpn_link.probe_many((t_cur, t_gpt, t_yt), 10, None)}
 		again, gpt, yt = by_id["cursor"], by_id["gpt"], by_id["youtube"]
 		say("адаптер " + _fmt(again) + "; " + _fmt(gpt) + "; " + _fmt(yt))
-		for attempt in range(5):
+		warm_deadline = time.monotonic() + 18.0
+		attempt = 0
+		while time.monotonic() < warm_deadline:
 			if _stopped():
 				break
 			retry_list = []
 			if not again.ok and again.klass in ("dns", "refused", "timeout"):
 				retry_list.append(t_cur)
-			# Пока cursor прогревается, или если gpt/yt словили только стартовый dns — перепроверим их вместе.
 			if not gpt.ok and (gpt.klass == "dns" or (not again.ok and gpt.klass in ("refused", "timeout"))):
 				retry_list.append(t_gpt)
 			if not yt.ok and (yt.klass == "dns" or (not again.ok and yt.klass in ("refused", "timeout"))):
 				retry_list.append(t_yt)
 			if not retry_list:
 				break
-			# После dns-промаха (15мс) ждём коротко, чтобы не терять секунды на прогрев TUN DNS.
-			time.sleep(0.6 if all(by_id[t.id].klass == "dns" for t in retry_list) else 1.2)
+			attempt += 1
+			# dns-промах почти мгновенный — даём TUN DNS дольше ожить, чем 0.6с.
+			pause = 1.2 if all(by_id[t.id].klass == "dns" for t in retry_list) else 1.5
+			time.sleep(pause)
 			for it in vpn_link.probe_many(retry_list, 10, None):
 				by_id[it.target] = it
 			again, gpt, yt = by_id["cursor"], by_id["gpt"], by_id["youtube"]
-			say("повтор " + str(attempt + 1) + ": " + "; ".join(_fmt(by_id[t.id]) for t in retry_list))
+			say("повтор " + str(attempt) + ": " + "; ".join(_fmt(by_id[t.id]) for t in retry_list))
 		if _stopped():
 			result_text = "Остановлено из окна Link."
 			say(result_text)
+			_remember_result(result_text)
 			return
 		if not again.ok:
+			why = f"DNS туннеля не открыл Cursor на {node.name}" if again.klass == "dns" else f"Cursor не открылся через {node.name} ({again.klass})"
 			if again.klass == "dns":
 				dns_failed.append("agentn.api5.cursor.sh")
 				import vpn_report
 
 				vpn_report.auto_bg(f"dns fail на {node.name}: agentn.api5.cursor.sh")
-			say(f"Cursor не открылся через {node.name} — автопереключение")
+			say(why + " — автопереключение")
+			_publish("search", "tun", node.name, note=why)
 			sel.record_failure(node)
 			failed_keys.add(sel.node_key(node))
 			session.stop()
@@ -496,6 +522,7 @@ def run() -> None:
 			f"Cursor ок. ChatGPT: {gpt.klass}. YouTube: {yt.klass}."
 		)
 		say(result_text)
+		_remember_result(result_text)
 		_start_game_bypass()
 		fails = 0
 		need_failover = False
@@ -510,48 +537,36 @@ def run() -> None:
 			note = w.sync_zapret_routes()
 			if note:
 				say(note)
-			check = vpn_link.probe_target(vpn_link._target_by_id("cursor"), 10, None)
-			say("проверка " + _fmt(check))
-			if check.ok:
+			# Keepalive: смотрим все три цели. Один мигающий Cursor не рвёт туннель.
+			alive = vpn_link.probe_many((t_cur, t_gpt, t_yt), 10, None)
+			by_live = {it.target: it for it in alive}
+			check = by_live["cursor"]
+			gpt = by_live.get("gpt", gpt)
+			yt = by_live.get("youtube", yt)
+			say("проверка " + _fmt(check) + "; " + _fmt(gpt) + "; " + _fmt(yt))
+			if check.ok or gpt.ok:
 				fails = 0
-				sel.record_success(node, check.ms)
-				# Раз в несколько удачных проб обновляем gpt/yt — иначе точки врут неделями.
-				if int(time.monotonic()) // 20 % 3 == 0:
-					extra = vpn_link.probe_many(
-						(vpn_link._target_by_id("gpt"), vpn_link._target_by_id("youtube")),
-						10,
-						None,
-					)
-					by_id = {it.target: it for it in extra}
-					gpt = by_id.get("gpt", gpt)
-					yt = by_id.get("youtube", yt)
+				if check.ok:
+					sel.record_success(node, check.ms)
 				_publish(
 					"up",
 					"tun",
 					node.name,
-					{"cursor": "ok", "gpt": "ok" if gpt.ok else gpt.klass, "youtube": "ok" if yt.ok else yt.klass},
+					{"cursor": "ok" if check.ok else check.klass, "gpt": "ok" if gpt.ok else gpt.klass, "youtube": "ok" if yt.ok else yt.klass},
 					node.source or "",
 				)
 				continue
 			fails += 1
-			# При сбое Cursor не оставляем старый зелёный GPT/YT — перепроверяем.
-			extra = vpn_link.probe_many(
-				(vpn_link._target_by_id("gpt"), vpn_link._target_by_id("youtube")),
-				10,
-				None,
-			)
-			by_id = {it.target: it for it in extra}
-			gpt = by_id.get("gpt", gpt)
-			yt = by_id.get("youtube", yt)
 			_publish(
-				"search" if fails < 2 else "down",
+				"search" if fails < 3 else "down",
 				"tun",
 				node.name,
 				{"cursor": check.klass, "gpt": "ok" if gpt.ok else gpt.klass, "youtube": "ok" if yt.ok else yt.klass},
 				node.source or "",
+				note=f"узел молчит ({fails}/3)",
 			)
-			if fails >= 2:
-				say(f"узел {node.name} дважды не ответил — автопереключение")
+			if fails >= 3:
+				say(f"узел {node.name}: Cursor и GPT трижды не ответили — автопереключение")
 				need_failover = True
 				break
 		if _stopped():
@@ -567,8 +582,14 @@ def run() -> None:
 		return
 
 	probe_failed = True
-	result_text = "Исчерпаны попытки автопереключения. Link останавливается. Чужие VPN не трогал."
+	result_text = (
+		"Не удалось подключиться: DNS не отвечает"
+		if dns_failed
+		else "Не удалось подключиться: серверы не отвечают"
+	)
 	say(result_text)
+	_remember_result(result_text)
+	_publish("down", "off", "", note=result_text)
 
 
 def main() -> int:
@@ -617,6 +638,7 @@ def main() -> int:
 		cleanup()
 	text = (result_text or "Проверка кончилась.") + (" " + restore_note if restore_note else "")
 	say(text)
+	_remember_result(text.strip())
 	if probe_failed or result_text.startswith("Сбой") or dns_failed:
 		reason = result_text[:120] or "сбой"
 		if dns_failed:
